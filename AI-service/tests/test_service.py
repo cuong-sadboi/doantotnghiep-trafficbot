@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import datetime
 import unittest
 from unittest.mock import patch
@@ -62,12 +63,49 @@ class TrainingTests(unittest.TestCase):
 
 class ApiTests(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("AI_SERVICE_KEY", None)
+        os.environ.pop("RENDER", None)
         self.client = app.test_client()
         self.rows = pd.read_csv(ROOT / "synthetic_data.csv", nrows=8)[FEATURES].to_dict("records")
 
     def test_ready(self):
         self.assertTrue(self.client.get("/health").json["model_ready"])
         self.assertEqual(self.client.get("/model/info").json["features"], FEATURES)
+
+    def test_render_requires_key_except_health(self):
+        with patch.dict(os.environ, RENDER="true"):
+            self.assertEqual(self.client.get("/health").status_code, 200)
+            self.assertEqual(self.client.get("/model/info").status_code, 503)
+            self.assertEqual(self.client.post("/predict", json=self.rows[0]).status_code, 503)
+            self.assertEqual(self.client.post("/predict/batch", json={}).status_code, 503)
+
+    def test_invalid_configuration_denied_even_locally(self):
+        for key in ("", "x" * 31, " " * 32, "a" * 31 + "\n"):
+            with patch.dict(os.environ, AI_SERVICE_KEY=key):
+                self.assertEqual(self.client.get("/model/info").status_code, 503)
+
+    def test_service_authentication(self):
+        key = "x" * 32
+        with patch.dict(os.environ, AI_SERVICE_KEY=key):
+            self.assertEqual(self.client.get("/health").status_code, 200)
+            self.assertEqual(self.client.get("/model/info").status_code, 401)
+            self.assertEqual(self.client.post("/predict", json={}).status_code, 401)
+            self.assertEqual(self.client.post("/predict/batch", json={}).status_code, 401)
+            for value in ("Basic " + key, "Bearer bad", "Bearer " + "z" * 32):
+                response = self.client.get("/model/info", headers={"Authorization": value})
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.headers["WWW-Authenticate"], "Bearer")
+            headers = {"Authorization": "Bearer " + key}
+            with patch.dict(os.environ, RENDER="true"):
+                self.assertEqual(self.client.get("/model/info", headers=headers).status_code, 200)
+                single = self.client.post("/predict", json=self.rows[0], headers=headers)
+                batch = self.client.post("/predict/batch", json={"sessions": self.rows}, headers=headers)
+                self.assertEqual(single.status_code, 200)
+                self.assertEqual(batch.status_code, 200)
+                self.assertEqual(single.json, batch.json["results"][0])
 
     def test_unavailable_classifier(self):
         with patch("app.load_model", side_effect=FileNotFoundError("private path")):

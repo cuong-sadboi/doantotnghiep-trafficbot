@@ -1,4 +1,5 @@
-"""Internal Flask API consumed by the NestJS backend."""
+"""Flask API consumed by the NestJS backend."""
+from hmac import compare_digest
 import os
 
 from flask import Flask, jsonify, request
@@ -9,6 +10,24 @@ from predict import InvalidSession, load_model, predict, predict_batch
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
 MAX_BATCH = 500
+
+
+@app.before_request
+def authenticate_service():
+    if request.endpoint == "health":
+        return None
+
+    key = os.environ.get("AI_SERVICE_KEY")
+    on_render = os.getenv("RENDER", "").strip().lower() == "true"
+    if key is None and not on_render:
+        return None
+    if not key or len(key) < 32 or not key.isascii() or not key.isprintable() or " " in key:
+        return jsonify(error="Service authentication unavailable"), 503
+
+    scheme, _, supplied = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not compare_digest(supplied.encode(), key.encode()):
+        return jsonify(error="Unauthorized"), 401, {"WWW-Authenticate": "Bearer"}
+    return None
 
 
 @app.errorhandler(InvalidSession)

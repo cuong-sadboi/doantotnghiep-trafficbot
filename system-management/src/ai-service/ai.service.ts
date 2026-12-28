@@ -37,10 +37,18 @@ export interface PredictResponse {
 @Injectable()
 export class AiService {
   private readonly url: string;
+  private readonly key?: string;
   constructor(
     private readonly http: HttpService,
     config: ConfigService,
   ) {
+    this.key = config.get<string>('AI_SERVICE_KEY')?.trim();
+    if (
+      (this.key || config.get<string>('RENDER') === 'true') &&
+      (!this.key || this.key.length < 32)
+    ) {
+      throw new Error('Set AI_SERVICE_KEY to at least 32 random characters');
+    }
     this.url = config
       .get<string>('AI_SERVICE_URL', 'http://localhost:5000')
       .replace(/\/$/, '');
@@ -53,7 +61,10 @@ export class AiService {
           method: data === undefined ? 'GET' : 'POST',
           url: this.url + path,
           data,
-          timeout: 12000,
+          headers: this.key
+            ? { Authorization: 'Bearer ' + this.key }
+            : undefined,
+          timeout: 75000,
           maxRedirects: 0,
         }),
       );

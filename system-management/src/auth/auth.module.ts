@@ -17,6 +17,7 @@ export function jwtOptions(config: ConfigService) {
   for (const name of [
     'FIREWALL_SERVICE_KEY',
     'INGEST_SERVICE_KEY',
+    'AI_SERVICE_KEY',
     'FIREWALL_WEBHOOK_TOKEN',
   ]) {
     const key = config.get<string>(name)?.trim();

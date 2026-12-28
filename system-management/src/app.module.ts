@@ -33,6 +33,16 @@ import { FirewallModule } from './firewall/firewall.module';
           type: 'mysql' as const,
           host,
           port: Number(configService.get<string>('MYSQL_PORT') ?? 3306),
+          connectorPackage: 'mysql2' as const,
+          ssl:
+            configService.get<string>('MYSQL_SSL') === 'true'
+              ? {
+                  rejectUnauthorized: true,
+                  verifyIdentity: true,
+                  minVersion: 'TLSv1.2' as const,
+                }
+              : undefined,
+          poolSize: 5,
           username,
           password,
           database,
