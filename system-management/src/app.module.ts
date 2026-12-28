@@ -9,7 +9,6 @@ import { AiModule } from './ai-service/ai.module';
 import { StreamsModule } from './streams/streams.module';
 import { FirewallModule } from './firewall/firewall.module';
 
-
 @Module({
   imports: [
     UsersModule,
@@ -20,7 +19,7 @@ import { FirewallModule } from './firewall/firewall.module';
     ConfigModule.forRoot({ isGlobal: true }),
     TypeOrmModule.forRootAsync({
       imports: [ConfigModule],
-      useFactory: async (configService: ConfigService) => {
+      useFactory: (configService: ConfigService) => {
         const host = configService.get<string>('MYSQL_HOST');
         const username = configService.get<string>('MYSQL_USER');
         const password = configService.get<string>('MYSQL_PASSWORD');
@@ -38,7 +37,8 @@ import { FirewallModule } from './firewall/firewall.module';
           password,
           database,
           autoLoadEntities: true,
-          synchronize: configService.get<string>('MYSQL_SYNCHRONIZE') === 'true',
+          synchronize:
+            configService.get<string>('MYSQL_SYNCHRONIZE') === 'true',
           logging: configService.get<string>('MYSQL_LOGGING') === 'true',
         };
       },
@@ -48,4 +48,4 @@ import { FirewallModule } from './firewall/firewall.module';
   controllers: [AppController],
   providers: [AppService],
 })
-export class AppModule { }
+export class AppModule {}

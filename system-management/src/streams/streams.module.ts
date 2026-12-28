@@ -1,3 +1,4 @@
+import { AiModule } from '../ai-service/ai.module';
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { HttpModule } from '@nestjs/axios';
@@ -10,6 +11,7 @@ import { FirewallModule } from '../firewall/firewall.module';
 @Module({
   imports: [
     HttpModule,
+    AiModule,
     TypeOrmModule.forFeature([StreamLogEntry, StreamIngestState]),
     FirewallModule,
   ],

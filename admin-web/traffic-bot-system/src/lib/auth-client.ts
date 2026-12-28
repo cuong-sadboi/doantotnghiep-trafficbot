@@ -1,6 +1,7 @@
 export type AuthProvider = 'local' | 'google';
 
 export interface AuthUser {
+  role: 'admin' | 'viewer';
   id: string;
   name: string;
   age: number;
@@ -37,12 +38,11 @@ type RequestOptions = RequestInit & {
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { token, headers, ...restOptions } = options;
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await (token ? authorizedFetch : publicFetch)(path, {
     ...restOptions,
     headers: {
       'Content-Type': 'application/json',
       ...(headers ?? {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
   });
 
@@ -60,6 +60,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 export function saveAccessToken(token: string) {
   if (typeof window !== 'undefined') {
     window.localStorage.setItem(TOKEN_KEY, token);
+    window.dispatchEvent(new Event('auth-change'));
   }
 }
 
@@ -73,6 +74,8 @@ export function getAccessToken() {
 export function clearAccessToken() {
   if (typeof window !== 'undefined') {
     window.localStorage.removeItem(TOKEN_KEY);
+    window.sessionStorage.removeItem('log-curator:raw-access-log');
+    window.dispatchEvent(new Event('auth-change'));
   }
 }
 
@@ -114,4 +117,19 @@ export async function getDashboard(token: string) {
     method: 'GET',
     token,
   });
+}
+function publicFetch(path: string, init?: RequestInit) {
+  return fetch(API_BASE_URL + path, { ...init, redirect: 'error', cache: 'no-store' });
+}
+
+export async function authorizedFetch(path: string, init?: RequestInit) {
+  const token = getAccessToken();
+  if (!token) throw new Error('Sign in to continue');
+  if (!path.startsWith('/') || path.startsWith('//')) throw new Error('Invalid API path');
+  const headers = new Headers(init?.headers);
+  headers.set('Authorization', 'Bearer ' + token);
+  const response = await publicFetch(path, { ...init, headers });
+  if (token !== getAccessToken()) throw new Error('Session changed');
+  if (response.status === 401) clearAccessToken();
+  return response;
 }

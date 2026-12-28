@@ -1,4 +1,9 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, MoreThanOrEqual, Between, LessThanOrEqual } from 'typeorm';
 import { HttpService } from '@nestjs/axios';
@@ -10,7 +15,29 @@ import { StreamIngestState } from './entities/stream-ingest-state.entity';
 import { FirewallService } from '../firewall/firewall.service';
 import { FirewallAction } from '../firewall/entities/blocked-ip.entity';
 
-const LOG_REGEX = /^(\S+) - - \[(.+?)\] "(\S+) (\S+) \S+" (\d+) (\d+) ".*?" "(.*?)"/;
+import { BadRequestException, ConflictException } from '@nestjs/common';
+import type { FindManyOptions, FindOptionsWhere } from 'typeorm';
+import { AiService } from '../ai-service/ai.service';
+import { parseAccessLine } from '../ai-service/access-log';
+
+export function normalizeLogSource(raw: string) {
+  if (typeof raw !== 'string' || raw.length > 2048)
+    throw new BadRequestException('Invalid source URL');
+  const match =
+    /^https:\/\/www\.pythonanywhere\.com\/(?:api\/v0\/user\/([A-Za-z0-9_-]+)\/files\/path|user\/([A-Za-z0-9_-]+)\/files)\/var\/log\/([a-zA-Z0-9_.-]+\.log(?:\.\d+)?(?:\.gz)?)$/.exec(
+      raw,
+    );
+  if (!match)
+    throw new BadRequestException(
+      'Use a PythonAnywhere HTTPS access log under /var/log/',
+    );
+  return (
+    'https://www.pythonanywhere.com/api/v0/user/' +
+    (match[1] ?? match[2]) +
+    '/files/path/var/log/' +
+    match[3]
+  );
+}
 
 @Injectable()
 export class StreamsService implements OnModuleInit, OnModuleDestroy {
@@ -20,6 +47,13 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
   private sourceKey: string;
   private sourceUrl: string;
   private apiToken: string;
+  private ml: {
+    analyzedAt: string;
+    total: number;
+    bots_detected: number;
+    requestCount: number;
+  } | null = null;
+  private revision = 0;
   private readonly pollIntervalMs: number;
 
   constructor(
@@ -30,69 +64,92 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
     private readonly httpService: HttpService,
     private readonly configService: ConfigService,
     private readonly firewallService: FirewallService,
+    private readonly ai: AiService,
   ) {
-    this.sourceKey = this.configService.get<string>('STREAM_SOURCE_KEY') ?? 'pythonanywhere';
+    this.sourceKey =
+      this.configService.get<string>('STREAM_SOURCE_KEY') ?? 'pythonanywhere';
     this.sourceUrl = this.configService.get<string>('STREAM_SOURCE_URL') ?? '';
     this.apiToken = this.configService.get<string>('STREAM_API_TOKEN') ?? '';
-    this.pollIntervalMs = Number(this.configService.get<string>('STREAM_POLL_INTERVAL_MS') ?? 60000);
+    this.pollIntervalMs = Number(
+      this.configService.get<string>('STREAM_POLL_INTERVAL_MS') ?? 60000,
+    );
+    if (!Number.isFinite(this.pollIntervalMs) || this.pollIntervalMs < 5000)
+      throw new Error('STREAM_POLL_INTERVAL_MS must be at least 5000');
+    if (this.sourceUrl) normalizeLogSource(this.sourceUrl);
   }
 
   async updateConfig(
     sourceUrl: string,
     apiToken: string,
-    sourceKey = 'custom_site',
+    sourceKey = this.sourceKey,
     ddosEnabled?: boolean,
     ddosThreshold?: number,
     ddosLimitRpm?: number,
     ddosLimitDuration?: number,
   ) {
-    if (this.intervalId) {
-      clearInterval(this.intervalId);
-      this.intervalId = null;
+    normalizeLogSource(sourceUrl);
+    if (typeof sourceKey !== 'string' || !/^[\w.-]{1,64}$/.test(sourceKey))
+      throw new BadRequestException('Invalid source key');
+    if (this.isPolling)
+      throw new ConflictException('Stream busy, retry shortly');
+    if (apiToken !== undefined && typeof apiToken !== 'string')
+      throw new BadRequestException('Invalid token');
+    const token = apiToken?.trim() || this.apiToken;
+    if (!token || /[\s\r\n]/.test(token) || token.length > 256)
+      throw new BadRequestException('Specify a valid token');
+    if (ddosEnabled !== undefined && typeof ddosEnabled !== 'boolean')
+      throw new BadRequestException('Invalid protection flag');
+    for (const limit of [ddosThreshold, ddosLimitRpm, ddosLimitDuration]) {
+      if (
+        limit !== undefined &&
+        (!Number.isSafeInteger(limit) || limit <= 0 || limit > 1000000)
+      )
+        throw new BadRequestException('Invalid rate limit');
     }
-
-    const urlChanged = this.sourceUrl !== sourceUrl || this.sourceKey !== sourceKey;
-    this.sourceUrl = sourceUrl;
-    this.apiToken = apiToken;
-    this.sourceKey = sourceKey;
-
+    this.isPolling = true;
     try {
-      // Update/Create state in DB
-      const state = await this.getOrCreateState();
-      state.sourceUrl = sourceUrl;
-      state.apiToken = apiToken;
-      if (urlChanged) {
+      const existing = await this.stateRepository.findOne({
+        where: { sourceKey },
+      });
+      const state = existing ?? this.stateRepository.create({ sourceKey });
+      if (state.sourceUrl !== sourceUrl) {
         state.lastByteOffset = 0;
         state.lastPartialLine = null;
       }
+      state.sourceUrl = sourceUrl;
+      state.apiToken = null;
       if (ddosEnabled !== undefined) state.ddosEnabled = ddosEnabled;
       if (ddosThreshold !== undefined) state.ddosThreshold = ddosThreshold;
       if (ddosLimitRpm !== undefined) state.ddosLimitRpm = ddosLimitRpm;
-      if (ddosLimitDuration !== undefined) state.ddosLimitDuration = ddosLimitDuration;
+      if (ddosLimitDuration !== undefined)
+        state.ddosLimitDuration = ddosLimitDuration;
       await this.stateRepository.save(state);
-
-      this.logger.log(`Stream configuration updated. Source: ${sourceUrl}, Key: ${sourceKey}`);
-
-      // Start fetching immediately
-      await this.pollOnce();
-    } catch (err: any) {
-      this.logger.error(`Failed to apply new stream config: ${err?.message}`);
+      this.sourceKey = sourceKey;
+      this.sourceUrl = sourceUrl;
+      this.apiToken = token;
+      this.revision++;
+      this.ml = null;
+    } finally {
+      this.isPolling = false;
     }
-
-    // Restart the polling interval
-    this.intervalId = setInterval(() => this.pollOnce(), this.pollIntervalMs);
-
+    if (this.intervalId) clearInterval(this.intervalId);
+    this.onModuleInit();
     return { success: true };
   }
 
   onModuleInit() {
     if (!this.sourceUrl || !this.apiToken) {
-      this.logger.warn('Stream polling disabled: STREAM_SOURCE_URL or STREAM_API_TOKEN missing.');
+      this.logger.warn(
+        'Stream polling disabled: STREAM_SOURCE_URL or STREAM_API_TOKEN missing.',
+      );
       return;
     }
 
-    this.pollOnce();
-    this.intervalId = setInterval(() => this.pollOnce(), this.pollIntervalMs);
+    void this.pollOnce();
+    this.intervalId = setInterval(
+      () => void this.pollOnce(),
+      this.pollIntervalMs,
+    );
   }
 
   onModuleDestroy() {
@@ -101,8 +158,20 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async getEntries(limit = 200, offset = 0, timeframe?: string, startDate?: string, endDate?: string) {
-    let whereClause: any = {};
+  async getEntries(
+    limit = 200,
+    offset = 0,
+    timeframe?: string,
+    startDate?: string,
+    endDate?: string,
+  ) {
+    if (
+      !Number.isSafeInteger(limit) ||
+      !Number.isSafeInteger(offset) ||
+      [startDate, endDate].some((v) => v && !Number.isFinite(Date.parse(v)))
+    )
+      throw new BadRequestException('Invalid pagination or date range');
+    let whereClause: FindOptionsWhere<StreamLogEntry> = {};
 
     if (startDate || endDate) {
       const start = startDate ? new Date(startDate) : null;
@@ -116,7 +185,6 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
         whereClause.loggedAt = LessThanOrEqual(end);
       }
     } else if (timeframe) {
-      const now = new Date();
       let startDate = new Date();
 
       if (timeframe === 'day') {
@@ -139,8 +207,9 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
       };
     }
 
-    const findOptions: any = {
-      where: whereClause,
+    const findOptions: FindManyOptions<StreamLogEntry> = {
+      where: { ...whereClause, sourceKey: this.sourceKey },
+      take: 10000,
       order: { loggedAt: 'DESC', id: 'DESC' },
     };
 
@@ -153,11 +222,14 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async getStatus() {
-    const state = await this.stateRepository.findOne({ where: { sourceKey: this.sourceKey } });
+    const state = await this.stateRepository.findOne({
+      where: { sourceKey: this.sourceKey },
+    });
     return {
       sourceKey: this.sourceKey,
-      sourceUrl: state?.sourceUrl ?? this.sourceUrl,
-      apiToken: state?.apiToken ?? this.apiToken,
+      sourceUrl: this.sourceUrl,
+      tokenConfigured: Boolean(this.apiToken),
+      ml: this.ml,
       lastByteOffset: state?.lastByteOffset ?? 0,
       updatedAt: state?.updatedAt ?? null,
       ddosEnabled: state?.ddosEnabled ?? false,
@@ -173,7 +245,7 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async pollOnce() {
-    if (this.isPolling) return;
+    if (this.isPolling || !this.sourceUrl || !this.apiToken) return;
     this.isPolling = true;
 
     try {
@@ -200,17 +272,25 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
       if (currentBytes === startOffset) {
         await this.stateRepository.update(
           { sourceKey: this.sourceKey },
-          { updatedAt: new Date() }
+          { updatedAt: new Date() },
         );
         return;
       }
 
-      const newChunk = buffer.subarray(startOffset).toString('utf8');
-      const merged = `${state.lastPartialLine ?? ''}${newChunk}`;
-      const lines = merged.split(/\r?\n/);
-      const lastLine = lines.pop() ?? '';
-      const hasTrailingNewline = newChunk.endsWith('\n') || newChunk.endsWith('\r\n');
-      const partialLine = hasTrailingNewline ? '' : lastLine;
+      // Keep only a byte offset. A partial line can contain credentials.
+      // Old cursors may include bytes from a line that was never committed.
+      if (state.lastPartialLine) {
+        startOffset = Math.max(
+          0,
+          startOffset - Buffer.byteLength(state.lastPartialLine),
+        );
+      }
+      const complete = buffer.lastIndexOf(10) + 1;
+      if (complete <= startOffset) return;
+      const lines = buffer
+        .subarray(startOffset, complete)
+        .toString('utf8')
+        .split(/\r?\n/);
 
       const entries = lines
         .map((line) => this.parseLine(line))
@@ -218,120 +298,106 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
         .map((entry) => ({ ...entry, sourceKey: this.sourceKey }));
 
       if (entries.length > 0) {
-        await this.entryRepository.save(entries);
-        await this.detectDdosAndAutoLimit(entries);
+        await this.entryRepository.save(entries, { chunk: 250 });
       }
 
       await this.stateRepository.save({
         ...state,
+        apiToken: null,
         sourceUrl: this.sourceUrl,
-        lastByteOffset: currentBytes,
-        lastPartialLine: partialLine || null,
+        lastByteOffset: complete,
+        lastPartialLine: null,
       });
-    } catch (error: any) {
-      const message = error?.message ?? 'Unknown stream polling error';
-      this.logger.error(`Stream poll failed: ${message}`);
+      if (entries.length) await this.afterIngest(entries);
+    } catch {
+      this.logger.error('Stream poll failed');
     } finally {
       this.isPolling = false;
     }
   }
 
   private async fetchLogContent(): Promise<string | null> {
-    const apiUrl = this.normalizePythonAnywhereUrl(this.sourceUrl);
-    const isGzip = this.sourceUrl.toLowerCase().endsWith('.gz');
-
     try {
       const response = await firstValueFrom(
-        this.httpService.get(apiUrl, {
-          responseType: isGzip ? 'arraybuffer' : 'text',
-          headers: {
-            Authorization: `Token ${this.apiToken}`,
-          },
+        this.httpService.get<ArrayBuffer>(normalizeLogSource(this.sourceUrl), {
+          responseType: 'arraybuffer',
+          timeout: 12000,
+          maxRedirects: 0,
+          maxContentLength: 8 * 1024 * 1024,
+          headers: { Authorization: 'Token ' + this.apiToken },
         }),
       );
-
-      if (isGzip) {
-        try {
-          const decompressed = gunzipSync(response.data);
-          return decompressed.toString('utf8');
-        } catch (gzError: any) {
-          this.logger.error(`Failed to decompress gzip file: ${gzError?.message ?? gzError}`);
-          return null;
-        }
-      }
-
-      return typeof response.data === 'string' ? response.data : String(response.data ?? '');
-    } catch (error: any) {
-      const status = error?.response?.status;
-      const message = error?.response?.data?.error ?? error?.response?.data?.message ?? error?.message ?? 'Fetch failed';
-      this.logger.error(`Stream fetch failed (${status ?? 'unknown'}): ${message}`);
+      const bytes = Buffer.from(response.data);
+      return (
+        this.sourceUrl.endsWith('.gz')
+          ? gunzipSync(bytes, { maxOutputLength: 16 * 1024 * 1024 })
+          : bytes
+      ).toString('utf8');
+    } catch {
+      this.logger.error('Unable to load configured access log');
       return null;
     }
   }
 
-  private normalizePythonAnywhereUrl(url: string): string {
-    if (url.includes('/api/v0/user/')) {
-      return url;
-    }
-
-    const match = url.match(/\/user\/([^/]+)\/files\/(.+)$/);
-    if (!match) {
-      return url;
-    }
-
-    const user = match[1];
-    const filePath = match[2];
-    return `https://www.pythonanywhere.com/api/v0/user/${user}/files/path/${filePath}`;
-  }
-
-  private parseLine(line: string): StreamLogEntry | null {
-    const trimmed = line.trim();
-    if (!trimmed) return null;
-
-    const match = trimmed.match(LOG_REGEX);
-    if (!match) return null;
-
-    const [, ip, tsStr, method, path, status, size, userAgent] = match;
-    const loggedAt = this.parseDate(tsStr);
-
+  private parseLine(line: string) {
+    const event = parseAccessLine(line);
+    if (!event) return null;
     return this.entryRepository.create({
+      ...event,
       sourceKey: this.sourceKey,
-      ip,
-      method,
-      path,
-      status: Number(status),
-      size: Number(size),
-      userAgent,
-      loggedAt,
-      rawLine: trimmed,
+      rawLine: '',
     });
   }
 
-  private parseDate(tsStr: string): Date {
-    const parts = tsStr.match(/^(\d+)\/(\w+)\/(\d+):(\d+):(\d+):(\d+) ([\+\-]\d+)$/);
-    if (!parts) return new Date();
+  async ingest(logText: string) {
+    if (
+      typeof logText !== 'string' ||
+      !logText.trim() ||
+      Buffer.byteLength(logText) > 40960
+    )
+      throw new BadRequestException('Invalid access log batch');
+    const lines = logText.trim().split(/\r?\n/);
+    if (lines.length > 500) throw new BadRequestException('Limit 500 lines');
+    const entries = lines.map((line) => {
+      const entry = this.parseLine(line);
+      if (!entry) throw new BadRequestException('Malformed combined log');
+      return entry;
+    });
+    await this.entryRepository.save(entries, { chunk: 250 });
+    await this.afterIngest(entries);
+    return { accepted: entries.length };
+  }
 
-    const [, day, month, year, hour, minute, second] = parts;
-    const months: Record<string, number> = {
-      Jan: 0,
-      Feb: 1,
-      Mar: 2,
-      Apr: 3,
-      May: 4,
-      Jun: 5,
-      Jul: 6,
-      Aug: 7,
-      Sep: 8,
-      Oct: 9,
-      Nov: 10,
-      Dec: 11,
-    };
-
-    return new Date(Date.UTC(Number(year), months[month], Number(day), Number(hour), Number(minute), Number(second)));
+  private async afterIngest(entries: StreamLogEntry[]) {
+    const key = entries[0].sourceKey;
+    if (key !== this.sourceKey) return;
+    const revision = ++this.revision;
+    this.ml = null;
+    await this.detectDdosAndAutoLimit(entries);
+    try {
+      const recent = await this.entryRepository.find({
+        where: { sourceKey: key },
+        order: { loggedAt: 'DESC', id: 'DESC' },
+        take: 500,
+      });
+      if (!recent.length) return;
+      const { total, bots_detected } = await this.ai.analyzeEntries(recent);
+      if (revision === this.revision)
+        this.ml = {
+          analyzedAt: new Date().toISOString(),
+          total,
+          bots_detected,
+          requestCount: recent.length,
+        };
+    } catch {
+      this.logger.warn('ML unavailable, log entries retained');
+    }
   }
 
   private async getOrCreateState(): Promise<StreamIngestState> {
-    const existing = await this.stateRepository.findOne({ where: { sourceKey: this.sourceKey } });
+    const existing = await this.stateRepository.findOne({
+      where: { sourceKey: this.sourceKey },
+    });
     if (existing) return existing;
 
     const created = this.stateRepository.create({
@@ -357,10 +423,12 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
       const autoLimitDuration = state.ddosLimitDuration ?? 24;
 
       // Find the latest timestamp in the new batch as reference time
-      const referenceTime = newEntries.reduce((max, entry) => 
-        entry.loggedAt.getTime() > max.getTime() ? entry.loggedAt : max, 
-        newEntries[0].loggedAt
+      const referenceTime = newEntries.reduce(
+        (max, entry) =>
+          entry.loggedAt.getTime() > max.getTime() ? entry.loggedAt : max,
+        newEntries[0].loggedAt,
       );
+      if (Math.abs(Date.now() - referenceTime.getTime()) > 60000) return;
       const oneMinuteAgo = new Date(referenceTime.getTime() - 60 * 1000);
 
       for (const ip of uniqueIps) {
@@ -368,6 +436,7 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
         const count = await this.entryRepository.count({
           where: {
             ip,
+            sourceKey: newEntries[0].sourceKey,
             loggedAt: Between(oneMinuteAgo, referenceTime),
           },
         });
@@ -391,13 +460,13 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
                 `Successfully applied auto rate-limit rule for IP ${ip} (${autoLimitRpm} RPM, ${autoLimitDuration}h)`,
               );
             }
-          } catch (err: any) {
-            this.logger.error(`Failed to apply auto rate-limit rule for IP ${ip}: ${err?.message}`);
+          } catch {
+            this.logger.error('Failed to apply auto rate-limit rule');
           }
         }
       }
-    } catch (err: any) {
-      this.logger.error(`Error in DDoS auto rate-limit detection: ${err?.message}`);
+    } catch {
+      this.logger.error('Rate-limit detection failed');
     }
   }
 }

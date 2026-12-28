@@ -1,28 +1,27 @@
 "use client";
 
 import {
-  BellOutlined,
   CheckCircleOutlined,
-  CloseOutlined,
-  CodeOutlined,
   DatabaseOutlined,
   GlobalOutlined,
   InfoCircleOutlined,
   KeyOutlined,
   RobotOutlined,
-  SearchOutlined,
   SettingOutlined,
   SyncOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
-import { useEffect, useState } from "react";
-import DashboardSidebar from "@/components/DashboardSidebar";
-import NavbarAuthArea from "@/components/NavbarAuthArea";
+import { useCallback, useEffect, useState } from "react";
 import { useLanguage } from "@/context/LanguageContext";
 import { translations } from "@/lib/translations";
-import { API_BASE_URL } from "@/lib/auth-client";
+import { authorizedFetch } from "@/lib/auth-client";
 
 interface StreamStatus {
+  tokenConfigured: boolean;
+  ddosEnabled?: boolean;
+  ddosThreshold?: number;
+  ddosLimitRpm?: number;
+  ddosLimitDuration?: number;
   sourceKey: string;
   sourceUrl: string;
   lastByteOffset: number;
@@ -72,58 +71,58 @@ export default function SettingsPage() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
 
-  const fetchStreamStatus = async () => {
+  const fetchStreamStatus = useCallback(async () => {
     setLoadingStream(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/streams/status`);
+      const res = await authorizedFetch(`/streams/status`);
       if (!res.ok) throw new Error(language === "vi" ? "Không thể tải trạng thái dòng dữ liệu." : "Unable to load stream status.");
       const data = (await res.json()) as StreamStatus;
       setStatus(data);
       setSourceKey(data.sourceKey || "");
       setSourceUrl(data.sourceUrl || "");
-      if ((data as any).apiToken) setApiToken((data as any).apiToken);
-      setDdosEnabled((data as any).ddosEnabled ?? false);
-      setDdosThreshold((data as any).ddosThreshold ?? 100);
-      setDdosLimitRpm((data as any).ddosLimitRpm ?? 60);
-      setDdosLimitDuration((data as any).ddosLimitDuration ?? 24);
-    } catch (err: any) {
-      console.error(err);
+
+      setDdosEnabled(data.ddosEnabled ?? false);
+      setDdosThreshold(data.ddosThreshold ?? 100);
+      setDdosLimitRpm(data.ddosLimitRpm ?? 60);
+      setDdosLimitDuration(data.ddosLimitDuration ?? 24);
+    } catch (err) {
+      setConfigError(err instanceof Error ? err.message : "Unable to load stream status.");
     } finally {
       setLoadingStream(false);
     }
-  };
+  }, [language]);
 
-  const fetchAIInfo = async () => {
+  const fetchAIInfo = useCallback(async () => {
     setLoadingAI(true);
     setAiError(null);
     try {
-      const res = await fetch(`${API_BASE_URL}/ai/model-info`);
+      const res = await authorizedFetch(`/ai/model-info`);
       if (!res.ok) throw new Error(language === "vi" ? "Không thể kết nối tới AI Engine." : "Failed to connect to AI Engine.");
       const data = (await res.json()) as AIModelInfo;
       if (data.error) {
         throw new Error(data.error);
       }
       setAiInfo(data);
-    } catch (err: any) {
-      setAiError(err?.message || (language === "vi" ? "Đã xảy ra lỗi khi kết nối tới dịch vụ AI." : "An error occurred while connecting to the AI service."));
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : (language === "vi" ? "Đã xảy ra lỗi khi kết nối tới dịch vụ AI." : "An error occurred while connecting to the AI service."));
     } finally {
       setLoadingAI(false);
     }
-  };
+  }, [language]);
 
   useEffect(() => {
     fetchStreamStatus();
-  }, []);
+  }, [fetchStreamStatus]);
 
   useEffect(() => {
     if (activeTab === "ai" && !aiInfo) {
       fetchAIInfo();
     }
-  }, [activeTab]);
+  }, [activeTab, aiInfo, fetchAIInfo]);
 
   const handleConfigSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!sourceUrl || !apiToken) {
+    if (!sourceUrl || (!apiToken.trim() && !status?.tokenConfigured)) {
       setConfigError(language === "vi" ? "Vui lòng điền đầy đủ URL và API Token." : "Please fill in both URL and API Token.");
       return;
     }
@@ -133,12 +132,12 @@ export default function SettingsPage() {
     setConfigSuccess(false);
 
     try {
-      const res = await fetch(`${API_BASE_URL}/streams/config`, {
+      const res = await authorizedFetch(`/streams/config`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sourceUrl,
-          apiToken,
+          apiToken: apiToken.trim() || undefined,
           sourceKey: sourceKey || undefined,
           ddosEnabled,
           ddosThreshold: Number(ddosThreshold),
@@ -148,10 +147,11 @@ export default function SettingsPage() {
       });
 
       if (!res.ok) throw new Error(language === "vi" ? "Lỗi khi cập nhật cấu hình stream từ Backend." : "Error updating stream config from Backend.");
+      setApiToken("");
       setConfigSuccess(true);
       fetchStreamStatus();
-    } catch (err: any) {
-      setConfigError(err?.message || (language === "vi" ? "Có lỗi xảy ra khi lưu cấu hình." : "An error occurred while saving the configuration."));
+    } catch (err) {
+      setConfigError(err instanceof Error ? err.message : (language === "vi" ? "Có lỗi xảy ra khi lưu cấu hình." : "An error occurred while saving the configuration."));
     } finally {
       setSavingConfig(false);
     }
@@ -163,19 +163,19 @@ export default function SettingsPage() {
     setSyncSuccess(false);
 
     try {
-      const res = await fetch(`${API_BASE_URL}/streams/sync`, { method: "POST" });
+      const res = await authorizedFetch(`/streams/sync`, { method: "POST" });
       if (!res.ok) throw new Error(language === "vi" ? "Đồng bộ log thất bại." : "Log synchronization failed.");
       setSyncSuccess(true);
       fetchStreamStatus();
-    } catch (err: any) {
-      setSyncError(err?.message || (language === "vi" ? "Có lỗi xảy ra khi đồng bộ." : "An error occurred during synchronization."));
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : (language === "vi" ? "Có lỗi xảy ra khi đồng bộ." : "An error occurred during synchronization."));
     } finally {
       setSyncing(false);
     }
   };
 
   const getFeatureDescription = (feature: string) => {
-    const details = (translations[language]?.settings?.aiTab?.features as any)?.[feature] || {
+    const details = (translations[language]?.settings?.aiTab?.features as Record<string, {label: string; desc: string}>)?.[feature] || {
       label: feature,
       desc: t("settings.aiTab.genericFeature")
     };
@@ -186,49 +186,6 @@ export default function SettingsPage() {
     <div className="min-h-screen bg-surface text-on-surface selection:bg-primary/30 selection:text-primary flex">
       <div className="flex flex-1 flex-col overflow-x-hidden">
         {/* Navigation Bar */}
-        <nav className="sticky top-0 z-50 flex h-16 w-full items-center justify-between border-b border-outline-variant/15 bg-background px-6 font-sans font-medium tracking-tight">
-          <div className="flex items-center gap-8">
-            <span className="text-xl font-bold tracking-tighter text-primary">Log Curator</span>
-            <div className="hidden gap-6 md:flex">
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/">
-                {t("navbar.dashboard")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/analytics">
-                {t("navbar.analytics")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/streams">
-                {t("navbar.streams")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/incidents">
-                {t("navbar.incidents")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/firewall">
-                {t("navbar.firewall")}
-              </a>
-              <a className="border-b-2 border-primary pb-1 text-primary transition-colors hover:bg-surface-container-high/40" href="/settings">
-                {t("navbar.settings")}
-              </a>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-4">
-            <div className="relative hidden lg:block">
-              <SearchOutlined className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-[#A1A1AA]" />
-              <input
-                className="w-72 rounded-xl border border-outline-variant/40 bg-surface-container-lowest/90 py-2 pl-10 pr-4 text-sm font-mono text-on-surface placeholder:text-[#8b919f] focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/30"
-                placeholder={t("navbar.search")}
-                type="text"
-              />
-            </div>
-            <button className="rounded-xl p-2 text-[#A1A1AA] transition-colors hover:bg-[#353535]/40" type="button">
-              <BellOutlined className="text-base" />
-            </button>
-            <button className="rounded-xl p-2 text-[#A1A1AA] transition-colors hover:bg-[#353535]/40" type="button">
-              <CodeOutlined className="text-base" />
-            </button>
-            <NavbarAuthArea />
-          </div>
-        </nav>
 
         {/* Main Content Area */}
         <main className="px-6 pb-20 pt-10 flex-grow">
@@ -314,7 +271,7 @@ export default function SettingsPage() {
                           </label>
                           <input
                             type="text"
-                            placeholder={language === "vi" ? "Ví dụ: pythonanywhere_cuong" : "e.g. pythonanywhere_cuong"}
+                            placeholder={language === "vi" ? "Ví dụ: pythonanywhere_example" : "e.g. pythonanywhere_example"}
                             value={sourceKey}
                             onChange={(e) => setSourceKey(e.target.value)}
                             className="w-full rounded-xl border border-outline/30 bg-surface-container-lowest px-4 py-2.5 text-sm font-mono text-on-surface placeholder:text-outline-variant/50 focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
@@ -328,7 +285,7 @@ export default function SettingsPage() {
                           <input
                             type="url"
                             required
-                            placeholder="https://www.pythonanywhere.com/user/cuong1512/files/var/log/cuong1512.pythonanywhere.com.access.log"
+                            placeholder="https://www.pythonanywhere.com/user/username/files/var/log/username.pythonanywhere.com.access.log"
                             value={sourceUrl}
                             onChange={(e) => setSourceUrl(e.target.value)}
                             className="w-full rounded-xl border border-outline/30 bg-surface-container-lowest px-4 py-2.5 text-sm font-mono text-on-surface placeholder:text-outline-variant/50 focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
@@ -338,10 +295,15 @@ export default function SettingsPage() {
                         <div className="md:col-span-2">
                           <label className="block text-xs uppercase tracking-wider text-outline mb-2 font-bold">
                             {t("settings.streamForm.apiToken")}
+                            <span className="mt-1 block text-sm font-normal normal-case tracking-normal">
+                              {status?.tokenConfigured && (language === "vi" ? "Để trống để giữ token hiện tại. " : "Leave blank to keep the current token. ")}
+                              {language === "vi" ? "Token nhập tại đây chỉ có hiệu lực đến khi máy chủ khởi động lại." : "An override lasts until the server restarts."}
+                            </span>
                           </label>
                           <input
                             type="password"
-                            required
+                            autoComplete="new-password"
+                            required={!status?.tokenConfigured}
                             placeholder={language === "vi" ? "Nhập API Token bảo mật của bạn..." : "Enter your secure API Token..."}
                             value={apiToken}
                             onChange={(e) => setApiToken(e.target.value)}
@@ -574,14 +536,7 @@ export default function SettingsPage() {
                           <p className="text-xs text-on-surface-variant leading-relaxed">
                             {t("settings.aiTab.mechanismDesc")}
                           </p>
-                          <div className="mt-4 flex gap-2">
-                            <span className="rounded bg-error/10 border border-error/20 px-2 py-1 text-[10px] font-bold text-error">
-                              {t("settings.aiTab.criticalBot")}
-                            </span>
-                            <span className="rounded bg-amber-50/10 border border-amber-500/20 px-2 py-1 text-[10px] font-bold text-amber-400">
-                              {t("settings.aiTab.suspiciousBot")}
-                            </span>
-                          </div>
+
                         </div>
                       </div>
 
@@ -695,11 +650,11 @@ export default function SettingsPage() {
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
                       <div>
                         <span className="text-on-surface-variant/70 block">Database</span>
-                        <span className="font-mono text-on-surface font-bold block mt-1">MySQL 8.0</span>
+                        <span className="font-mono text-on-surface font-bold block mt-1">MySQL</span>
                       </div>
                       <div>
                         <span className="text-on-surface-variant/70 block">Backend Server</span>
-                        <span className="font-mono text-on-surface font-bold block mt-1">NestJS v10</span>
+                        <span className="font-mono text-on-surface font-bold block mt-1">NestJS v11</span>
                       </div>
                       <div>
                         <span className="text-on-surface-variant/70 block">AI Backend</span>
@@ -707,7 +662,7 @@ export default function SettingsPage() {
                       </div>
                       <div>
                         <span className="text-on-surface-variant/70 block">Frontend</span>
-                        <span className="font-mono text-on-surface font-bold block mt-1">Next.js v15 (App)</span>
+                        <span className="font-mono text-on-surface font-bold block mt-1">Next.js v16 (App)</span>
                       </div>
                     </div>
                   </div>
@@ -719,7 +674,7 @@ export default function SettingsPage() {
       </div>
 
       {/* Persistent Sidebar */}
-      <DashboardSidebar />
+
     </div>
   );
 }

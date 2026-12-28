@@ -2,7 +2,6 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
-  NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
@@ -18,8 +17,11 @@ import { LoginDto } from './dto/login.dto';
 import { RegisterDto } from './dto/register.dto';
 import { JwtUserPayload, PublicUser } from './types/auth.types';
 
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+import {
+  UUID_REGEX,
+  validateEmail,
+  validateUserFields,
+} from '../users/validation';
 
 @Injectable()
 export class AuthService {
@@ -69,7 +71,11 @@ export class AuthService {
       .where('user.email = :email', { email })
       .getOne();
 
-    if (!user?.passwordHash) {
+    if (
+      !user?.passwordHash ||
+      !user.isActive ||
+      user.provider !== UserProvider.LOCAL
+    ) {
       throw new UnauthorizedException('Invalid email or password');
     }
 
@@ -82,13 +88,15 @@ export class AuthService {
   }
 
   async loginWithGoogle(dto: GoogleLoginDto) {
-    if (!dto.idToken?.trim()) {
+    if (typeof dto?.idToken !== 'string' || !dto.idToken.trim()) {
       throw new BadRequestException('idToken is required');
     }
 
     const clientId = this.configService.get<string>('GOOGLE_CLIENT_ID');
     if (!clientId) {
-      throw new BadRequestException('GOOGLE_CLIENT_ID is not configured on server');
+      throw new BadRequestException(
+        'GOOGLE_CLIENT_ID is not configured on server',
+      );
     }
 
     let ticketPayload: {
@@ -110,20 +118,29 @@ export class AuthService {
       throw new UnauthorizedException('Invalid Google token');
     }
 
-    if (!ticketPayload.sub || !ticketPayload.email || !ticketPayload.email_verified) {
+    if (
+      !ticketPayload.sub ||
+      !ticketPayload.email ||
+      !ticketPayload.email_verified
+    ) {
       throw new UnauthorizedException('Google account email is not verified');
     }
 
     const email = ticketPayload.email.toLowerCase();
     const googleId = ticketPayload.sub;
-    const name = ticketPayload.name?.trim() || email.split('@')[0] || 'Google User';
+    const name =
+      ticketPayload.name?.trim() || email.split('@')[0] || 'Google User';
     const picture = ticketPayload.picture;
 
-    let user = await this.userRepository.findOne({
-      where: [{ googleId }, { email }],
-    });
+    let user = await this.userRepository.findOne({ where: { googleId } });
 
     if (!user) {
+      // Do not link a local account to a Google identity by email alone.
+      if (await this.userRepository.existsBy({ email })) {
+        throw new ConflictException(
+          'Sign in with the original account provider',
+        );
+      }
       user = await this.userRepository.save({
         name,
         email,
@@ -139,11 +156,8 @@ export class AuthService {
 
     const updates: Partial<User> = {};
 
-    if (!user.googleId) {
-      updates.googleId = googleId;
-    }
-    if (user.provider !== UserProvider.GOOGLE) {
-      updates.provider = UserProvider.GOOGLE;
+    if (!user.isActive || user.provider !== UserProvider.GOOGLE) {
+      throw new UnauthorizedException('Account unavailable');
     }
     if (picture && picture !== user.avatar) {
       updates.avatar = picture;
@@ -160,19 +174,18 @@ export class AuthService {
   }
 
   async me(userId: string) {
-    this.assertUuid(userId);
+    if (!UUID_REGEX.test(userId))
+      throw new UnauthorizedException('Invalid subject');
 
     const user = await this.userRepository.findOne({ where: { id: userId } });
-    if (!user) {
-      throw new NotFoundException('User not found');
+    if (!user?.isActive) {
+      throw new UnauthorizedException('Account unavailable');
     }
 
     return this.toPublicUser(user);
   }
 
-  async dashboard(userId: string) {
-    const user = await this.me(userId);
-
+  dashboard(user: PublicUser) {
     return {
       profile: user,
       widgets: {
@@ -180,7 +193,8 @@ export class AuthService {
           ? Math.max(
               0,
               Math.floor(
-                (Date.now() - new Date(user.createdAt).getTime()) / (1000 * 60 * 60 * 24),
+                (Date.now() - new Date(user.createdAt).getTime()) /
+                  (1000 * 60 * 60 * 24),
               ),
             )
           : 0,
@@ -202,35 +216,26 @@ export class AuthService {
   }
 
   private validateRegisterPayload(dto: RegisterDto) {
-    if (!dto.name?.trim()) {
-      throw new BadRequestException('name is required');
-    }
-    if (!dto.email?.trim()) {
-      throw new BadRequestException('email is required');
-    }
-    if (!dto.password || dto.password.length < 6) {
-      throw new BadRequestException('password must be at least 6 characters');
-    }
+    validateUserFields(dto);
     if (
-      dto.age !== undefined &&
-      (typeof dto.age !== 'number' || Number.isNaN(dto.age) || dto.age < 0)
+      typeof dto.password !== 'string' ||
+      dto.password.length < 8 ||
+      Buffer.byteLength(dto.password) > 72
     ) {
-      throw new BadRequestException('age must be a positive number');
+      throw new BadRequestException(
+        'Password must be at least 8 characters and at most 72 bytes',
+      );
     }
   }
 
   private validateLoginPayload(dto: LoginDto) {
-    if (!dto.email?.trim()) {
-      throw new BadRequestException('email is required');
-    }
-    if (!dto.password) {
-      throw new BadRequestException('password is required');
-    }
-  }
-
-  private assertUuid(id: string) {
-    if (!UUID_REGEX.test(id)) {
-      throw new BadRequestException('Invalid user id');
+    validateEmail(dto?.email);
+    if (
+      typeof dto.password !== 'string' ||
+      !dto.password ||
+      Buffer.byteLength(dto.password) > 72
+    ) {
+      throw new BadRequestException('Invalid password');
     }
   }
 
@@ -238,9 +243,6 @@ export class AuthService {
     const publicUser = this.toPublicUser(user);
     const payload: JwtUserPayload = {
       sub: publicUser.id,
-      email: publicUser.email,
-      name: publicUser.name,
-      provider: publicUser.provider,
     };
 
     return {
@@ -252,11 +254,17 @@ export class AuthService {
   }
 
   private get jwtExpiresIn() {
-    return this.configService.get<string>('JWT_EXPIRES_IN') ?? '7d';
+    return this.configService.get<string>('JWT_EXPIRES_IN') ?? '1h';
   }
 
   private toPublicUser(user: User): PublicUser {
     return {
+      role: this.configService
+        .get<string>('ADMIN_USER_IDS')
+        ?.split(',')
+        .some((id) => id.trim().toLowerCase() === user.id.toLowerCase())
+        ? 'admin'
+        : 'viewer',
       id: user.id,
       name: user.name,
       age: user.age ?? 0,

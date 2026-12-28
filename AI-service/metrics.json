@@ -1,0 +1,60 @@
+{
+  "seed": 42,
+  "training_source": "synthetic_data.csv",
+  "synthetic_input_rows": 10000,
+  "synthetic_removed_duplicates_or_overlap": 0,
+  "training_rows": 8000,
+  "training_bot_rows": 2520,
+  "matrix_order": "rows = true, columns = predicted, classes = [non-bot, bot]",
+  "synthetic_holdout": {
+    "rows": 2000,
+    "distinct_feature_vectors": 2000,
+    "accuracy": 1.0,
+    "bot_precision": 1.0,
+    "bot_recall": 1.0,
+    "bot_f1": 1.0,
+    "confusion_matrix": [
+      [
+        1370,
+        0
+      ],
+      [
+        0,
+        630
+      ]
+    ]
+  },
+  "log_rule_agreement": {
+    "rows": 86,
+    "distinct_feature_vectors": 38,
+    "accuracy": 0.5581395348837209,
+    "bot_precision": 0.6268656716417911,
+    "bot_recall": 0.7636363636363637,
+    "bot_f1": 0.6885245901639344,
+    "confusion_matrix": [
+      [
+        6,
+        25
+      ],
+      [
+        13,
+        42
+      ]
+    ]
+  },
+  "log_labels_matching_user_agent_flag": 86,
+  "impurity_importance": {
+    "requests_per_minute": 0.11314159420755601,
+    "session_duration": 0.3854024685064339,
+    "unique_pages": 0.04849179367515619,
+    "avg_click_interval": 0.11845193850372332,
+    "is_headless": 0.14462865468254874,
+    "user_agent_length": 0.16449947366098566,
+    "visit_count": 0.025384076763596383
+  },
+  "limitations": [
+    "Synthetic holdout shares the training generator.",
+    "Log labels come from rules that use model inputs. Agreement cannot measure production accuracy.",
+    "Repeated log vectors are counted once per original session."
+  ]
+}

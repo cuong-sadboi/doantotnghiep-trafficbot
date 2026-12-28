@@ -52,3 +52,11 @@ db/mongodb/
 *.db
 *.sqlite
 
+
+# Keep logs and credentials outside Git
+**/accesslog*.txt
+system-management/log.txt
+.env.*
+!.env.example
+*.pem
+*.key

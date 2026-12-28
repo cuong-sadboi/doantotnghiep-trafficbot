@@ -6,10 +6,7 @@ import { FirewallController } from './firewall.controller';
 import { FirewallService } from './firewall.service';
 
 @Module({
-  imports: [
-    TypeOrmModule.forFeature([BlockedIp]),
-    HttpModule,
-  ],
+  imports: [TypeOrmModule.forFeature([BlockedIp]), HttpModule],
   controllers: [FirewallController],
   providers: [FirewallService],
   exports: [FirewallService],

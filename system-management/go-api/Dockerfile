@@ -1,24 +1,9 @@
-# Giai đoạn Build
-FROM golang:1.21-alpine AS builder
-
+FROM golang:1.26-alpine AS build
 WORKDIR /app
-
-# Sao chép tệp mã nguồn duy nhất
-COPY api.go .
-
-# Khởi tạo go mod tạm thời và biên dịch tĩnh (static build) để chạy không cần Go runtime
-RUN go mod init go-api && \
-    CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o api api.go
-
-# Giai đoạn Chạy (Runtime)
-FROM alpine:latest
-
-WORKDIR /
-
-# Sao chép file chạy từ builder
-COPY --from=builder /app/api /api
-
-# Khai báo cổng chạy Go API
+COPY go.mod *.go ./
+RUN go test ./... && CGO_ENABLED=0 go build -trimpath -o /collector .
+FROM alpine:3.23
+COPY --from=build /collector /collector
+USER 65532:65532
 EXPOSE 8080
-
-CMD ["/api"]
+ENTRYPOINT ["/collector"]

@@ -5,21 +5,15 @@ Features: requests_per_minute, session_duration, unique_pages,
 Label:    0 = Real User, 1 = Bot
 """
 
+import argparse
 import re
 import csv
-import math
 from datetime import datetime
 from collections import defaultdict
 
-LOG_FILE = "accesslog_16_05_14_05_2026.txt"
-OUTPUT_CSV = "dataset.csv"
-
-# Known bot UA patterns (label=1)
-BOT_PATTERNS = [
-    r"bingbot", r"googlebot", r"OAI-SearchBot", r"Go-http-client",
-    r"bot", r"crawl", r"spider", r"slurp", r"DuckDuckBot",
-    r"Baiduspider", r"YandexBot", r"facebookexternalhit",
-]
+# Preserve the historical log labelling rule for this evaluation slice.
+# The original parser matched these substrings against lowercase user agents.
+BOT_PATTERNS = ["bot", "crawl", "spider", "slurp", "facebookexternalhit"]
 
 # Known scanner paths (strong bot signal)
 SCANNER_PATHS = [
@@ -35,8 +29,7 @@ DATE_FORMAT = "%d/%b/%Y:%H:%M:%S %z"
 
 
 def is_bot_ua(ua: str) -> bool:
-    ua_lower = ua.lower()
-    return any(re.search(p, ua_lower) for p in BOT_PATTERNS)
+    return any(pattern in ua.lower() for pattern in BOT_PATTERNS)
 
 
 def parse_log(filepath: str):
@@ -59,7 +52,7 @@ def parse_log(filepath: str):
 
 def engineer_features(sessions: dict) -> list:
     rows = []
-    for ip, requests in sessions.items():
+    for requests in sessions.values():
         if len(requests) < 1:
             continue
 
@@ -94,7 +87,7 @@ def engineer_features(sessions: dict) -> list:
             avg_click_interval = 0.0
 
         # is_headless: 1 if UA is bot/headless
-        is_headless = 1 if is_bot_ua(ua) else 0
+        is_headless = int(bool(re.search(r'bot|crawl|spider|headless', ua, re.IGNORECASE)))
 
         user_agent_length = len(ua)
 
@@ -113,7 +106,6 @@ def engineer_features(sessions: dict) -> list:
             label = 0
 
         rows.append({
-            "ip": ip,
             "requests_per_minute": round(requests_per_minute, 4),
             "session_duration": round(session_duration, 2),
             "unique_pages": unique_pages,
@@ -129,7 +121,7 @@ def engineer_features(sessions: dict) -> list:
 
 def save_csv(rows: list, output: str):
     fieldnames = [
-        "ip", "requests_per_minute", "session_duration", "unique_pages",
+        "requests_per_minute", "session_duration", "unique_pages",
         "avg_click_interval", "is_headless", "user_agent_length",
         "visit_count", "label"
     ]
@@ -151,7 +143,13 @@ def print_summary(rows: list):
 
 
 if __name__ == "__main__":
-    sessions = parse_log(LOG_FILE)
+    parser = argparse.ArgumentParser(description="Convert private logs to IP-free, rule-labelled features.")
+    parser.add_argument("logfile", help="Local path to the private access log")
+    parser.add_argument("--output", default="dataset.csv")
+    args = parser.parse_args()
+    sessions = parse_log(args.logfile)
+    if not sessions:
+        parser.error("No compatible access log rows found")
     rows = engineer_features(sessions)
     print_summary(rows)
-    save_csv(rows, OUTPUT_CSV)
+    save_csv(rows, args.output)

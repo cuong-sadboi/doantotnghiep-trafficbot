@@ -1,4 +1,11 @@
-import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm';
+import {
+  Column,
+  CreateDateColumn,
+  Entity,
+  Index,
+  PrimaryGeneratedColumn,
+  UpdateDateColumn,
+} from 'typeorm';
 
 export enum UserProvider {
   LOCAL = 'local',
@@ -27,7 +34,13 @@ export class User {
   @Column({ type: 'enum', enum: UserProvider, default: UserProvider.LOCAL })
   provider!: UserProvider;
 
-  @Column({ type: 'varchar', length: 255, nullable: true, unique: true })
+  @Column({
+    type: 'varchar',
+    length: 255,
+    nullable: true,
+    unique: true,
+    select: false,
+  })
   googleId?: string | null;
 
   @Column({ type: 'varchar', length: 255, nullable: true })

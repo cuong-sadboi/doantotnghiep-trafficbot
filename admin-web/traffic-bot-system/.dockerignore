@@ -9,3 +9,7 @@ out/
 .env.production.local
 Dockerfile
 .dockerignore
+
+.env.*
+
+.env

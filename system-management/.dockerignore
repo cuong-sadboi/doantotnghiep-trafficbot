@@ -12,3 +12,6 @@ go-api/
 data/
 db/
 test/
+
+.env.*
+log.txt

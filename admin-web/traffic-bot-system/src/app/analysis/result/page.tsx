@@ -3,20 +3,16 @@
 import {
   ArrowDownOutlined,
   ArrowUpOutlined,
-  BellOutlined,
   CodeOutlined,
   DatabaseOutlined,
   GlobalOutlined,
   LineChartOutlined,
-  SearchOutlined,
   UserOutlined,
 } from "@ant-design/icons";
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import DashboardSidebar from "@/components/DashboardSidebar";
-import NavbarAuthArea from "@/components/NavbarAuthArea";
 import { useLanguage } from "@/context/LanguageContext";
-import { API_BASE_URL } from "@/lib/auth-client";
+import { authorizedFetch } from "@/lib/auth-client";
 import {
   CartesianGrid,
   Cell,
@@ -38,55 +34,55 @@ const tooltipStyle = {
   borderRadius: 10,
 };
 
+interface Analysis {
+  total: number;
+  bots_detected: number;
+  results: {ip: string; is_bot: boolean; confidence: number; visit_count: number}[];
+  stats: null | {
+    statusCodes: Record<string, number>;
+    totalBandwidth: number;
+    avgResponseSize: number;
+    timeline: {time: string; bandwidth: number; ok: number; warning: number; error: number}[];
+  };
+}
+
 export default function AnalysisResultPage() {
   const { language, t } = useLanguage();
-  const [loading, setLoading] = useState(false);
-  const [realData, setRealData] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
+  const [realData, setRealData] = useState<Analysis | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
-    const rawLog = sessionStorage.getItem("log-curator:raw-access-log");
-    if (rawLog) {
-      handleAnalyze(rawLog);
-    }
+    const controller = new AbortController();
+    const send = async () => {
+      const logText = sessionStorage.getItem("log-curator:raw-access-log");
+      sessionStorage.removeItem("log-curator:raw-access-log");
+      try {
+        if (!logText) return;
+        const response = await authorizedFetch("/ai/analyze-logs", {
+          method: "POST",
+          signal: controller.signal,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ logText }),
+        });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        const data: Analysis = await response.json();
+        if (!data.total || !data.stats) throw new Error("Nginx Combined · 0");
+        setRealData(data);
+      } catch (error) {
+        if (!controller.signal.aborted) setErrorMessage(error instanceof Error ? error.message : "Request failed");
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    };
+    const id = window.setTimeout(send, 0);
+    return () => { window.clearTimeout(id); controller.abort(); };
   }, []);
 
-  const handleAnalyze = async (logText: string) => {
-    setLoading(true);
-    setErrorMessage(null);
-    try {
-      const response = await fetch(`${API_BASE_URL}/ai/analyze-logs`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ logText }),
-      });
-      if (!response.ok) {
-        let message = language === "vi" ? "Phân tích thất bại" : "Analysis failed";
-        try {
-          const body = await response.json();
-          message = body?.error || body?.message || message;
-        } catch {
-          const text = await response.text();
-          if (text) message = text;
-        }
-        setRealData(null);
-        setErrorMessage(message);
-        return;
-      }
-      const data = await response.json();
-      setRealData(data);
-    } catch (error) {
-      console.error("Failed to analyze logs:", error);
-      setRealData(null);
-      setErrorMessage(language === "vi" ? "Phân tích thất bại. Vui lòng xác minh dịch vụ AI đang chạy." : "Analysis failed. Please verify the AI service is running.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const stats = realData?.stats;
+  const requestCount = Object.values(stats?.statusCodes ?? {}).reduce((a,b) => a+b, 0);
   const requestsData = stats?.timeline || [];
-  const transferData = stats?.timeline?.map((t: any) => ({ time: t.time, value: t.bandwidth })) || [];
+  const transferData = stats?.timeline?.map((t) => ({ time: t.time, value: t.bandwidth })) || [];
 
   const statusCodes = stats
     ? Object.entries(stats.statusCodes).map(([name, value]) => ({
@@ -104,20 +100,20 @@ export default function AnalysisResultPage() {
 
   const trafficSegments = realData
     ? [
-        { name: "Real User", value: realData.total - realData.bots_detected, color: "#57cd81" },
-        { name: "Bots", value: realData.bots_detected, color: "#eb4349" },
+        { name: language === "vi" ? "Không gắn cờ" : "Unflagged", value: realData.total - realData.bots_detected, color: "#57cd81" },
+        { name: language === "vi" ? "Nghi là bot" : "Suspected bot", value: realData.bots_detected, color: "#eb4349" },
       ]
     : [];
 
   const botPercentage =
-    realData?.total > 0 ? ((realData.bots_detected / realData.total) * 100).toFixed(1) : "0";
+    realData && realData.total > 0 ? ((realData.bots_detected / realData.total) * 100).toFixed(1) : "0";
   const successRate =
-    stats && realData?.total > 0
+    stats && requestCount > 0
       ? (
           (Object.entries(stats.statusCodes)
             .filter(([k]) => k.startsWith("2"))
             .reduce((s, [, v]) => s + (v as number), 0) /
-            realData.total) *
+            requestCount) *
           100
         ).toFixed(1)
       : "0";
@@ -125,52 +121,9 @@ export default function AnalysisResultPage() {
   return (
     <div className="selection:bg-primary/30 selection:text-primary min-h-screen bg-surface flex">
       <div className="flex flex-1 flex-col overflow-x-hidden">
-        <nav className="sticky top-0 z-50 flex h-16 w-full items-center justify-between border-b border-outline-variant/15 bg-background px-6 font-sans font-medium tracking-tight">
-          <div className="flex items-center gap-8">
-            <span className="text-xl font-bold tracking-tighter text-primary">Log Curator</span>
-            <div className="hidden gap-6 md:flex">
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/">
-                {t("navbar.dashboard")}
-              </a>
-              <a className="border-b-2 border-primary pb-1 text-primary transition-colors hover:bg-surface-container-high/40" href="/analytics">
-                {t("navbar.analytics")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/streams">
-                {t("navbar.streams")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/incidents">
-                {t("navbar.incidents")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/firewall">
-                {t("navbar.firewall")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/settings">
-                {t("navbar.settings")}
-              </a>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-4">
-            {loading && <span className="text-primary animate-pulse text-xs font-mono">PROCESSING...</span>}
-            <div className="relative hidden lg:block">
-              <SearchOutlined className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-[#A1A1AA]" />
-              <input
-                className="w-72 rounded-xl border border-outline-variant/40 bg-surface-container-lowest/90 py-2 pl-10 pr-4 text-sm font-mono text-on-surface placeholder:text-[#8b919f] focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/30"
-                placeholder={t("navbar.search")}
-                type="text"
-              />
-            </div>
-            <button className="rounded-xl p-2 text-[#A1A1AA] transition-colors hover:bg-[#353535]/40" type="button">
-              <BellOutlined className="text-base" />
-            </button>
-            <button className="rounded-xl p-2 text-[#A1A1AA] transition-colors hover:bg-[#353535]/40" type="button">
-              <CodeOutlined className="text-base" />
-            </button>
-            <NavbarAuthArea />
-          </div>
-        </nav>
 
       <main className="relative overflow-hidden px-6 pb-20 pt-10">
+        {loading && <p role="status" className="py-24 text-center text-primary">{language === "vi" ? "Đang phân tích…" : "Analyzing…"}</p>}
         {!realData && !loading && (
           <div className="flex flex-col items-center justify-center py-40 space-y-4">
             <div className="p-6 rounded-full bg-surface-container-high border border-outline/20">
@@ -179,7 +132,7 @@ export default function AnalysisResultPage() {
             <h2 className="text-2xl font-bold">{errorMessage ? (language === "vi" ? "Phân tích thất bại" : "Analysis Failed") : (language === "vi" ? "Không có dữ liệu" : "No Data Available")}</h2>
             <p className="text-on-surface-variant">
               {errorMessage ? (
-                errorMessage
+                <>{errorMessage} · <Link href="/analytics" className="text-primary underline">{t("navbar.analytics")}</Link></>
               ) : (
                 <>
                   {language === "vi" ? (
@@ -224,7 +177,7 @@ export default function AnalysisResultPage() {
                 <p className="mb-4 flex items-center gap-2 text-sm text-on-surface-variant">
                   <LineChartOutlined className="text-primary" /> {t("report.kpis.totalReqs")}
                 </p>
-                <p className="text-4xl font-bold tracking-tight">{realData?.total}</p>
+                <p className="text-4xl font-bold tracking-tight">{requestCount}</p>
                 <p className={`mt-2 flex items-center gap-2 text-sm ${+successRate > 90 ? "text-green-400" : "text-error"}`}>
                   {+successRate > 90 ? <ArrowUpOutlined /> : <ArrowDownOutlined />} {successRate}% {t("report.kpis.success")}
                 </p>
@@ -233,7 +186,7 @@ export default function AnalysisResultPage() {
                 <p className="mb-4 flex items-center gap-2 text-sm text-on-surface-variant">
                   <UserOutlined className="text-primary" /> {t("report.kpis.uniqueIps")}
                 </p>
-                <p className="text-4xl font-bold tracking-tight">{realData?.results?.length}</p>
+                <p className="text-4xl font-bold tracking-tight">{new Set(realData.results.map(row => row.ip)).size}</p>
               </div>
               <div className="rounded-xl border border-outline-variant/10 bg-surface-container-low p-5">
                 <p className="mb-4 flex items-center gap-2 text-sm text-on-surface-variant">
@@ -260,9 +213,9 @@ export default function AnalysisResultPage() {
                       <YAxis stroke="#8b919f" fontSize={10} />
                       <Tooltip contentStyle={tooltipStyle} />
                       <Legend />
-                      <Line type="monotone" dataKey="ok" name="2xx" stroke="#57cd81" dot={false} />
-                      <Line type="monotone" dataKey="warning" name="4xx" stroke="#ff9d0a" dot={false} />
-                      <Line type="monotone" dataKey="error" name="5xx" stroke="#ff5b66" dot={false} />
+                      <Line type="monotone" dataKey="ok" name={"<400"} stroke="#57cd81" dot={requestsData.length < 2} />
+                      <Line type="monotone" dataKey="warning" name="4xx" stroke="#ff9d0a" dot={requestsData.length < 2} />
+                      <Line type="monotone" dataKey="error" name="5xx" stroke="#ff5b66" dot={requestsData.length < 2} />
                     </LineChart>
                   </ResponsiveContainer>
                 </div>
@@ -277,7 +230,7 @@ export default function AnalysisResultPage() {
                       <XAxis dataKey="time" stroke="#8b919f" fontSize={10} />
                       <YAxis stroke="#8b919f" fontSize={10} />
                       <Tooltip contentStyle={tooltipStyle} />
-                      <Line type="monotone" dataKey="value" name="MB" stroke="#4ca6ff" dot={false} />
+                      <Line type="monotone" dataKey="value" name="MB" stroke="#4ca6ff" dot={requestsData.length < 2} />
                     </LineChart>
                   </ResponsiveContainer>
                 </div>
@@ -328,10 +281,10 @@ export default function AnalysisResultPage() {
                     <p className="text-sm font-semibold mb-2">{t("report.charts.topIps")}</p>
                     <div className="space-y-1">
                       {realData?.results
-                        ?.filter((r: any) => r.is_bot)
-                        .slice(0, 3)
-                        .map((r: any) => (
-                          <div className="flex justify-between text-xs font-mono" key={r.ip}>
+                        ?.filter((r) => r.is_bot)
+                        .sort((a,b) => b.confidence - a.confidence).slice(0, 3)
+                        .map((r, i) => (
+                          <div className="flex justify-between text-xs font-mono" key={r.ip + "-" + i}>
                             <span>{r.ip}</span>
                             <span className="text-error">{(r.confidence * 100).toFixed(0)}%</span>
                           </div>
@@ -357,8 +310,8 @@ export default function AnalysisResultPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-outline-variant/10">
-                    {realData?.results?.map((row: any) => (
-                      <tr className="hover:bg-white/[0.02]" key={row.ip}>
+                    {realData?.results?.map((row, i) => (
+                      <tr className="hover:bg-white/[0.02]" key={row.ip + "-" + i}>
                         <td className="py-4 font-mono text-sm">{row.ip}</td>
                         <td>
                           <span
@@ -366,7 +319,7 @@ export default function AnalysisResultPage() {
                               row.is_bot ? "bg-error/20 text-error" : "bg-green-500/20 text-green-400"
                             }`}
                           >
-                            {row.is_bot ? "BOT" : language === "vi" ? "NGƯỜI DÙNG" : "USER"}
+                            {row.is_bot ? (language === "vi" ? "NGHI LÀ BOT" : "SUSPECTED BOT") : language === "vi" ? "KHÔNG GẮN CỜ" : "UNFLAGGED"}
                           </span>
                         </td>
                         <td className="text-right text-sm">{row.visit_count}</td>
@@ -383,7 +336,7 @@ export default function AnalysisResultPage() {
         )}
       </main>
       </div>
-      <DashboardSidebar />
+
     </div>
   );
 }

@@ -1,23 +1,16 @@
 "use client";
 
 import {
-  BellOutlined,
-  CloseOutlined,
-  CodeOutlined,
   DeleteOutlined,
-  InfoCircleOutlined,
-  KeyOutlined,
   PlusOutlined,
   SafetyCertificateOutlined,
   SearchOutlined,
   SyncOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
-import { useEffect, useMemo, useState } from "react";
-import DashboardSidebar from "@/components/DashboardSidebar";
-import NavbarAuthArea from "@/components/NavbarAuthArea";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLanguage } from "@/context/LanguageContext";
-import { API_BASE_URL } from "@/lib/auth-client";
+import { authorizedFetch } from "@/lib/auth-client";
 
 interface BlockedIpRule {
   id: string;
@@ -51,31 +44,31 @@ export default function FirewallPage() {
   const [currentPage, setCurrentPage] = useState(1);
   const ITEMS_PER_PAGE = 10;
 
-  const fetchRules = async (showSpinner = true) => {
+  const fetchRules = useCallback(async (showSpinner = true) => {
     if (showSpinner) setLoading(true);
     else setRefreshing(true);
     setError(null);
 
     try {
-      const response = await fetch(`${API_BASE_URL}/firewall/rules`);
+      const response = await authorizedFetch(`/firewall/rules`);
       if (!response.ok) {
         throw new Error(language === "vi" ? "Không thể tải danh sách luật Firewall." : "Failed to load firewall rules.");
       }
       const data = (await response.json()) as BlockedIpRule[];
       setRules(data);
-    } catch (err: any) {
-      setError(err?.message ?? "An error occurred.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "An error occurred.");
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  };
+  }, [language]);
 
   useEffect(() => {
     fetchRules(true);
     const interval = setInterval(() => fetchRules(false), 15000);
     return () => clearInterval(interval);
-  }, []);
+  }, [fetchRules]);
 
   const handleCreateRule = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -88,7 +81,7 @@ export default function FirewallPage() {
     const durationHours = durationInput === "forever" ? 0 : Number(durationInput);
 
     try {
-      const response = await fetch(`${API_BASE_URL}/firewall/rules`, {
+      const response = await authorizedFetch(`/firewall/rules`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -111,8 +104,8 @@ export default function FirewallPage() {
       fetchRules(false);
 
       setTimeout(() => setFormSuccess(null), 3000);
-    } catch (err: any) {
-      setFormError(err?.message || t("firewall.form.error"));
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : t("firewall.form.error"));
     } finally {
       setFormSubmitting(false);
     }
@@ -120,7 +113,7 @@ export default function FirewallPage() {
 
   const handleUnblock = async (ip: string) => {
     try {
-      const response = await fetch(`${API_BASE_URL}/firewall/rules/${ip}`, {
+      const response = await authorizedFetch(`/firewall/rules/${ip}`, {
         method: "DELETE",
       });
 
@@ -131,8 +124,8 @@ export default function FirewallPage() {
       // Quick visual feedback
       setRules((prev) => prev.filter((r) => r.ip !== ip));
       fetchRules(false);
-    } catch (err: any) {
-      alert(err.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t("firewall.form.error"));
     }
   };
 
@@ -173,56 +166,14 @@ export default function FirewallPage() {
     <div className="min-h-screen bg-surface text-on-surface selection:bg-primary/30 selection:text-primary flex">
       <div className="flex flex-1 flex-col overflow-x-hidden">
         {/* Navigation Bar */}
-        <nav className="sticky top-0 z-50 flex h-16 w-full items-center justify-between border-b border-outline-variant/15 bg-background px-6 font-sans font-medium tracking-tight">
-          <div className="flex items-center gap-8">
-            <span className="text-xl font-bold tracking-tighter text-primary">Log Curator</span>
-            <div className="hidden gap-6 md:flex">
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/">
-                {t("navbar.dashboard")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/analytics">
-                {t("navbar.analytics")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/streams">
-                {t("navbar.streams")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/incidents">
-                {t("navbar.incidents")}
-              </a>
-              <a className="border-b-2 border-primary pb-1 text-primary transition-colors hover:bg-surface-container-high/40" href="/firewall">
-                {t("navbar.firewall")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/settings">
-                {t("navbar.settings")}
-              </a>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-4">
-            {refreshing && <span className="text-primary animate-pulse text-xs font-mono">{language === "vi" ? "ĐỒNG BỘ..." : "SYNCING..."}</span>}
-            <div className="relative hidden lg:block">
-              <SearchOutlined className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-[#A1A1AA]" />
-              <input
-                className="w-72 rounded-xl border border-outline-variant/40 bg-surface-container-lowest/90 py-2 pl-10 pr-4 text-sm font-mono text-on-surface placeholder:text-[#8b919f] focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/30"
-                placeholder={t("navbar.search")}
-                type="text"
-                value={filterQuery}
-                onChange={(e) => setFilterQuery(e.target.value)}
-              />
-            </div>
-            <button className="rounded-xl p-2 text-[#A1A1AA] transition-colors hover:bg-[#353535]/40" type="button" onClick={() => fetchRules(false)}>
-              <SyncOutlined className={`text-base ${refreshing ? "animate-spin" : ""}`} />
-            </button>
-            <NavbarAuthArea />
-          </div>
-        </nav>
 
         {/* Main Content */}
-        <main className="px-6 pb-20 pt-10 flex-grow">
+        <main aria-busy={loading || refreshing} className="px-6 pb-20 pt-10 flex-grow">
           <div className="mx-auto max-w-7xl space-y-8">
             <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-4">
               <div>
                 <p className="font-label text-xs uppercase tracking-[0.22em] text-primary">{t("firewall.securitySpace")}</p>
+                {error && <p role="alert" className="text-error">{error}</p>}
                 <h1 className="mt-2 text-4xl font-bold tracking-tight text-on-surface md:text-5xl">{t("firewall.title")}</h1>
                 <p className="mt-2 max-w-3xl text-on-surface-variant">{t("firewall.subtitle")}</p>
               </div>
@@ -279,7 +230,7 @@ export default function FirewallPage() {
                     </label>
                     <select
                       value={actionInput}
-                      onChange={(e) => setActionInput(e.target.value as any)}
+                      onChange={(e) => setActionInput(e.target.value as typeof actionInput)}
                       className="w-full rounded-xl border border-outline/30 bg-surface-container-lowest px-4 py-2.5 text-sm text-on-surface focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
                     >
                       <option value="BLOCK">{t("firewall.actionTypes.block")}</option>
@@ -501,7 +452,7 @@ export default function FirewallPage() {
       </div>
 
       {/* Sidebar */}
-      <DashboardSidebar />
+
     </div>
   );
 }

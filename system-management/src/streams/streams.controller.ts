@@ -1,9 +1,16 @@
+import { Access } from '../auth/access';
 import { Body, Controller, Get, Post, Query } from '@nestjs/common';
 import { StreamsService } from './streams.service';
 
 @Controller('streams')
 export class StreamsController {
-  constructor(private readonly streamsService: StreamsService) { }
+  constructor(private readonly streamsService: StreamsService) {}
+
+  @Access('ingest')
+  @Post('ingest')
+  ingest(@Body('logText') logText: string) {
+    return this.streamsService.ingest(logText);
+  }
 
   @Get('entries')
   getEntries(
@@ -15,7 +22,13 @@ export class StreamsController {
   ) {
     const take = limit ? Number(limit) : 200;
     const skip = offset ? Number(offset) : 0;
-    return this.streamsService.getEntries(take, skip, timeframe, startDate, endDate);
+    return this.streamsService.getEntries(
+      take,
+      skip,
+      timeframe,
+      startDate,
+      endDate,
+    );
   }
 
   @Get('status')

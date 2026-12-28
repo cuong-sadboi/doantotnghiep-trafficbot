@@ -1,4 +1,15 @@
-import { Injectable, Logger, HttpException, HttpStatus } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { isAxiosError } from 'axios';
+import {
+  parseAccessLine,
+  buildSessions,
+  summarize,
+  type LogEvent,
+} from './access-log';
 import { HttpService } from '@nestjs/axios';
 import { ConfigService } from '@nestjs/config';
 import { firstValueFrom } from 'rxjs';
@@ -25,166 +36,114 @@ export interface PredictResponse {
 
 @Injectable()
 export class AiService {
-  private readonly logger = new Logger(AiService.name);
-  private readonly aiServiceUrl: string;
-
+  private readonly url: string;
   constructor(
-    private readonly httpService: HttpService,
-    private readonly configService: ConfigService,
+    private readonly http: HttpService,
+    config: ConfigService,
   ) {
-    this.aiServiceUrl = this.configService.get<string>('AI_SERVICE_URL', 'http://localhost:5000');
+    this.url = config
+      .get<string>('AI_SERVICE_URL', 'http://localhost:5000')
+      .replace(/\/$/, '');
   }
 
-  async predict(data: PredictDto): Promise<PredictResponse> {
+  private async call<T>(path: string, data?: unknown): Promise<T> {
     try {
       const response = await firstValueFrom(
-        this.httpService.post<PredictResponse>(`${this.aiServiceUrl}/predict`, data),
+        this.http.request<T>({
+          method: data === undefined ? 'GET' : 'POST',
+          url: this.url + path,
+          data,
+          timeout: 12000,
+          maxRedirects: 0,
+        }),
       );
       return response.data;
-    } catch (error: any) {
-      const status = error?.response?.status ?? HttpStatus.INTERNAL_SERVER_ERROR;
-      const message =
-        error?.response?.data?.error ??
-        error?.response?.data?.message ??
-        'Failed to get prediction';
-      this.logger.error(`Failed to call AI Service: ${message}`);
-      throw new HttpException(message, status);
+    } catch (err) {
+      if (isAxiosError(err) && err.response?.status === 400)
+        throw new BadRequestException('Invalid session features');
+      throw new ServiceUnavailableException('Prediction service unavailable');
     }
   }
 
-  async analyzeRawLogs(logText: string): Promise<any> {
-    const sessions = this.parseNginxLogs(logText);
-    const features = this.engineerFeatures(sessions);
+  predict(data: PredictDto) {
+    if (!data) throw new BadRequestException('Missing session features');
+    const {
+      requests_per_minute,
+      session_duration,
+      unique_pages,
+      avg_click_interval,
+      is_headless,
+      user_agent_length,
+      visit_count,
+    } = data;
+    return this.call<PredictResponse>('/predict', {
+      requests_per_minute,
+      session_duration,
+      unique_pages,
+      avg_click_interval,
+      is_headless,
+      user_agent_length,
+      visit_count,
+    });
+  }
 
-    if (features.length === 0) {
-      return { results: [], total: 0, bots_detected: 0, stats: null };
-    }
+  getModelInfo() {
+    return this.call<Record<string, unknown>>('/model/info');
+  }
 
-    // Aggregate stats for charts
-    const statusCodes = {};
-    const timeline = {}; // grouped by hour:minute
-    let totalBandwidth = 0;
-
-    for (const [ip, requests] of Object.entries(sessions)) {
-      for (const req of requests as any[]) {
-        // Status code count
-        const status = req.status;
-        statusCodes[status] = (statusCodes[status] || 0) + 1;
-
-        // Bandwidth
-        totalBandwidth += req.size || 0;
-
-        // Timeline (e.g. "04:00 PM")
-        const hour = req.timestamp.getHours();
-        const ampm = hour >= 12 ? 'PM' : 'AM';
-        const displayHour = hour % 12 || 12;
-        const timeKey = `${displayHour.toString().padStart(2, '0')}:00 ${ampm}`;
-        
-        if (!timeline[timeKey]) timeline[timeKey] = { ok: 0, warning: 0, error: 0, bandwidth: 0 };
-        
-        if (status.startsWith('2')) timeline[timeKey].ok++;
-        else if (status.startsWith('4')) timeline[timeKey].warning++;
-        else if (status.startsWith('5')) timeline[timeKey].error++;
-        
-        timeline[timeKey].bandwidth += (req.size || 0) / (1024 * 1024); // MB
-      }
-    }
-
-    try {
-      const response = await firstValueFrom(
-        this.httpService.post(`${this.aiServiceUrl}/predict/batch`, { sessions: features }),
+  analyzeRawLogs(logText: string) {
+    if (
+      typeof logText !== 'string' ||
+      !logText.trim() ||
+      Buffer.byteLength(logText) > 1024 * 1024
+    )
+      throw new BadRequestException(
+        'Provide up to 1 MiB of combined access logs',
       );
-
-      const results = response.data.results.map((res: any, index: number) => ({
-        ...res,
-        ip: features[index].ip,
-        visit_count: features[index].visit_count,
-        unique_pages: features[index].unique_pages,
-      }));
-
-      return {
-        results,
-        total: response.data.total,
-        bots_detected: response.data.bots_detected,
-        stats: {
-          statusCodes,
-          totalBandwidth: +(totalBandwidth / (1024 * 1024)).toFixed(2), // MB
-          avgResponseSize: +(totalBandwidth / response.data.total / 1024).toFixed(2), // KB
-          timeline: Object.entries(timeline).map(([time, vals]: [string, any]) => ({
-            time,
-            ...vals,
-            bandwidth: +vals.bandwidth.toFixed(2),
-            // Add a sort key based on AM/PM and hour
-            _sort: (time.includes('PM') ? 12 : 0) + (+time.split(':')[0] % 12)
-          })).sort((a, b) => a._sort - b._sort)
-          .map(({ _sort, ...rest }) => rest)
-        }
-      };
-    } catch (error: any) {
-      const status = error?.response?.status ?? HttpStatus.INTERNAL_SERVER_ERROR;
-      const message =
-        error?.response?.data?.error ??
-        error?.response?.data?.message ??
-        'AI Service Error';
-      this.logger.error(`AI Service Error: ${message}`);
-      throw new HttpException(message, status);
-    }
+    const entries = logText
+      .split(/\r?\n/)
+      .map(parseAccessLine)
+      .filter((e): e is LogEvent => !!e);
+    if (!entries.length)
+      throw new BadRequestException('No valid combined access log lines');
+    return this.analyzeEntries(entries);
   }
 
-  private parseNginxLogs(logText: string): any {
-    const sessions: Record<string, any[]> = {};
-    const lines = logText.split(/\r?\n/).filter((l) => l.trim());
-    // Extended regex to capture status and size
-    const logRegex = /^(\S+) - - \[(.+?)\] "(\S+) (\S+) \S+" (\d+) (\d+) ".*?" "(.*?)"/;
-
-    for (const line of lines) {
-      const match = line.match(logRegex);
-      if (!match) continue;
-      const [_, ip, tsStr, method, path, status, size, ua] = match;
-      const timestamp = this.parseDate(tsStr);
-      if (!sessions[ip]) sessions[ip] = [];
-      sessions[ip].push({ timestamp, path, ua, status, size: +size });
+  async analyzeEntries(entries: LogEvent[]) {
+    const sessions = buildSessions(entries);
+    const results: Array<
+      PredictResponse & {
+        ip: string;
+        visit_count: number;
+        unique_pages: number;
+      }
+    > = [];
+    for (let i = 0; i < sessions.length; i += 500) {
+      const batch = sessions.slice(i, i + 500);
+      const data = await this.call<{ results: PredictResponse[] }>(
+        '/predict/batch',
+        { sessions: batch.map((s) => s.features) },
+      );
+      if (
+        !Array.isArray(data?.results) ||
+        data.results.length !== batch.length ||
+        data.results.some((row) => typeof row?.is_bot !== 'boolean')
+      )
+        throw new ServiceUnavailableException('Invalid prediction batch');
+      batch.forEach(({ ip, features }, index) =>
+        results.push({
+          ...data.results[index],
+          ip,
+          visit_count: features.visit_count,
+          unique_pages: features.unique_pages,
+        }),
+      );
     }
-    return sessions;
-  }
-
-  private parseDate(tsStr: string): Date {
-    const parts = tsStr.match(/^(\d+)\/(\w+)\/(\d+):(\d+):(\d+):(\d+) ([\+\-]\d+)$/);
-    if (!parts) return new Date();
-    const [_, day, month, year, h, m, s, tz] = parts;
-    const months: Record<string, number> = {
-      Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5,
-      Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11,
+    return {
+      results,
+      total: results.length,
+      bots_detected: results.filter((r) => r.is_bot).length,
+      stats: entries.length ? summarize(entries) : null,
     };
-    return new Date(Date.UTC(+year, months[month], +day, +h, +m, +s));
-  }
-
-  private engineerFeatures(sessions: Record<string, any[]>): any[] {
-    const rows: any[] = [];
-    for (const [ip, requests] of Object.entries(sessions)) {
-      requests.sort((a, b) => a.timestamp - b.timestamp);
-      const visit_count = requests.length;
-      const unique_pages = new Set(requests.map((r) => r.path)).size;
-      const ua = requests[0].ua;
-      const duration = (requests[visit_count - 1].timestamp - requests[0].timestamp) / 1000;
-      const rpm = duration > 0 ? (visit_count / duration) * 60 : visit_count * 60;
-
-      rows.push({
-        ip,
-        requests_per_minute: +rpm.toFixed(4),
-        session_duration: +duration.toFixed(2),
-        unique_pages,
-        avg_click_interval: visit_count > 1 ? +(duration / (visit_count - 1)).toFixed(4) : 0,
-        is_headless: /bot|crawl|spider|headless/i.test(ua) ? 1 : 0,
-        user_agent_length: ua.length,
-        visit_count,
-      });
-    }
-    return rows;
-  }
-
-  async getModelInfo(): Promise<any> {
-    const response = await firstValueFrom(this.httpService.get(`${this.aiServiceUrl}/model/info`));
-    return response.data;
   }
 }

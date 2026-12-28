@@ -1,18 +1,16 @@
-FROM python:3.10-slim
-
+FROM python:3.12-slim AS trainer
 WORKDIR /app
-
-# Cài đặt các thư viện cần thiết
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+COPY train.py predict.py dataset.csv synthetic_data.csv ./
+RUN python train.py
 
-# Sao chép toàn bộ mã nguồn và mô hình huấn luyện
-COPY . .
-
-# Khai báo cổng chạy ứng dụng
+FROM python:3.12-slim
+WORKDIR /app
+COPY --from=trainer /usr/local /usr/local
+COPY --from=trainer /app/model.pkl /app/metrics.json ./
+COPY predict.py app.py ./
+ENV PORT=5000 PYTHONDONTWRITEBYTECODE=1
+USER 65534:65534
 EXPOSE 5000
-
-ENV PORT=5000
-ENV DEBUG=false
-
 CMD ["python", "app.py"]

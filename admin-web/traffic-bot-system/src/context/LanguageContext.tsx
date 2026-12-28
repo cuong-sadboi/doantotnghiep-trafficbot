@@ -13,15 +13,17 @@ const LanguageContext = createContext<LanguageContextType | undefined>(undefined
 
 export const LanguageProvider = ({ children }: { children: ReactNode }) => {
   const [language, setLanguageState] = useState<Language>("vi");
-  const [isMounted, setIsMounted] = useState(false);
+
 
   useEffect(() => {
-    setIsMounted(true);
-    const savedLang = localStorage.getItem("lang") as Language;
-    if (savedLang === "vi" || savedLang === "en") {
-      setLanguageState(savedLang);
-    }
+    const id = requestAnimationFrame(() => {
+      const saved = localStorage.getItem('lang');
+      if (saved === 'vi' || saved === 'en') setLanguageState(saved);
+    });
+    return () => cancelAnimationFrame(id);
   }, []);
+
+  useEffect(() => { document.documentElement.lang = language; }, [language]);
 
   const setLanguage = (lang: Language) => {
     setLanguageState(lang);
@@ -31,42 +33,18 @@ export const LanguageProvider = ({ children }: { children: ReactNode }) => {
   };
 
   const t = (key: string, variables?: Record<string, string | number>): string => {
-    const keys = key.split(".");
-    let result: any = translations[language];
-
-    for (const k of keys) {
-      if (result && typeof result === "object" && k in result) {
-        result = result[k];
-      } else {
-        result = undefined;
-        break;
+    function lookup(lang: Language) {
+      let value: unknown = translations[lang];
+      for (const part of key.split('.')) {
+        if (!value || typeof value !== 'object' || !(part in value)) return;
+        value = (value as Record<string, unknown>)[part];
       }
+      return typeof value === 'string' ? value : undefined;
     }
-
-    if (typeof result !== "string") {
-      // Fallback to Vietnamese translation if English is missing, or return the key
-      let fallback: any = translations["vi"];
-      for (const k of keys) {
-        if (fallback && typeof fallback === "object" && k in fallback) {
-          fallback = fallback[k];
-        } else {
-          fallback = undefined;
-          break;
-        }
-      }
-      if (typeof fallback === "string") {
-        result = fallback;
-      } else {
-        return key;
-      }
+    let result = lookup(language) ?? lookup('vi') ?? key;
+    for (const [name, value] of Object.entries(variables ?? {})) {
+      result = result.replaceAll('{' + name + '}', String(value));
     }
-
-    if (variables) {
-      Object.entries(variables).forEach(([name, value]) => {
-        result = result.replace(new RegExp(`{${name}}`, "g"), String(value));
-      });
-    }
-
     return result;
   };
 

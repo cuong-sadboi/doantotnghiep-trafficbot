@@ -1,20 +1,12 @@
 "use client";
 
 import {
-  ArrowDownOutlined,
-  ArrowUpOutlined,
-  BellOutlined,
   CloseOutlined,
-  CodeOutlined,
-  DatabaseOutlined,
-  GlobalOutlined,
   LineChartOutlined,
-  SearchOutlined,
   SafetyCertificateOutlined,
-  UserOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   CartesianGrid,
   Legend,
@@ -25,10 +17,8 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import DashboardSidebar from "@/components/DashboardSidebar";
-import NavbarAuthArea from "@/components/NavbarAuthArea";
 import { useLanguage } from "@/context/LanguageContext";
-import { API_BASE_URL } from "@/lib/auth-client";
+import { authorizedFetch } from "@/lib/auth-client";
 
 interface StreamEntry {
   id: string;
@@ -114,7 +104,7 @@ export default function IncidentsPage() {
     const durationHours = durationInput === "forever" ? 0 : Number(durationInput);
 
     try {
-      const response = await fetch(`${API_BASE_URL}/firewall/rules`, {
+      const response = await authorizedFetch(`/firewall/rules`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -136,8 +126,8 @@ export default function IncidentsPage() {
         setQuickBlockIp(null);
         setBlockSuccess(null);
       }, 1500);
-    } catch (err: any) {
-      setBlockError(err.message || "Failed to apply block.");
+    } catch (err) {
+      setBlockError(err instanceof Error ? err.message : "Failed to apply block.");
     } finally {
       setBlockingSubmit(false);
     }
@@ -148,7 +138,7 @@ export default function IncidentsPage() {
   const [timeType, setTimeType] = useState<"day" | "week" | "month">("day");
   const [customVal, setCustomVal] = useState<string>("");
 
-  const calculateRange = (cType = caseType, tType = timeType, cVal = customVal) => {
+  const calculateRange = useCallback((cType = caseType, tType = timeType, cVal = customVal) => {
     const now = new Date();
     let start: Date | null = null;
     let end: Date | null = null;
@@ -165,7 +155,7 @@ export default function IncidentsPage() {
         const diff = start.getDate() - day + (day === 0 ? -6 : 1);
         start = new Date(start.setDate(diff));
         start.setHours(0, 0, 0, 0);
-        
+
         end = new Date(start);
         end.setDate(start.getDate() + 6);
         end.setHours(23, 59, 59, 999);
@@ -173,7 +163,7 @@ export default function IncidentsPage() {
         start = new Date();
         start.setDate(1);
         start.setHours(0, 0, 0, 0);
-        
+
         end = new Date(start.getFullYear(), start.getMonth() + 1, 0);
         end.setHours(23, 59, 59, 999);
       }
@@ -207,7 +197,7 @@ export default function IncidentsPage() {
           const firstMonday = new Date(year, 0, 1 + (days <= 4 ? 1 - days : 8 - days));
           start = new Date(firstMonday.getTime() + dayOffset * 24 * 60 * 60 * 1000);
           start.setHours(0, 0, 0, 0);
-          
+
           end = new Date(start);
           end.setDate(start.getDate() + 6);
           end.setHours(23, 59, 59, 999);
@@ -216,16 +206,16 @@ export default function IncidentsPage() {
         const [year, month] = cVal.split("-").map(Number);
         start = new Date(year, month - 1, 1);
         start.setHours(0, 0, 0, 0);
-        
+
         end = new Date(year, month, 0);
         end.setHours(23, 59, 59, 999);
       }
     }
 
     return { start, end };
-  };
+  }, [caseType, timeType, customVal]);
 
-  const fetchStreamData = async (
+  const fetchStreamData = useCallback(async (
     showSpinner: boolean,
     cType = caseType,
     tType = timeType,
@@ -240,19 +230,16 @@ export default function IncidentsPage() {
     setError(null);
 
     try {
-      if (showSpinner) {
-        await fetch(`${API_BASE_URL}/streams/sync`, { method: "POST" });
-      }
 
       const { start, end } = calculateRange(cType, tType, cVal);
-      let url = `${API_BASE_URL}/streams/entries`;
+      let url = `/streams/entries`;
       if (start && end) {
         url += `?startDate=${start.toISOString()}&endDate=${end.toISOString()}`;
       }
 
       const [entriesResponse, statusResponse] = await Promise.all([
-        fetch(url),
-        fetch(`${API_BASE_URL}/streams/status`),
+        authorizedFetch(url),
+        authorizedFetch(`/streams/status`),
       ]);
 
       if (!entriesResponse.ok) {
@@ -268,13 +255,13 @@ export default function IncidentsPage() {
 
       setEntries(entriesData);
       setStatus(statusData);
-    } catch (err: any) {
-      setError(err?.message ?? "Failed to load stream data.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load stream data.");
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  };
+  }, [caseType, timeType, customVal, calculateRange]);
 
   // Timeframe values initializer
   useEffect(() => {
@@ -308,7 +295,7 @@ export default function IncidentsPage() {
     fetchStreamData(true, caseType, timeType, customVal);
     const intervalId = setInterval(() => fetchStreamData(false, caseType, timeType, customVal), 10000);
     return () => clearInterval(intervalId);
-  }, [caseType, timeType, customVal]);
+  }, [caseType, timeType, customVal, fetchStreamData]);
 
   // Calculate incidents (IPs with Risk Score >= 50)
   const incidents = useMemo(() => {
@@ -429,7 +416,7 @@ export default function IncidentsPage() {
       })
       .filter((item) => item.riskScore >= 50) // ONLY incidents (Risk Score >= 50)
       .sort((a, b) => b.riskScore - a.riskScore);
-  }, [entries]);
+  }, [entries, language]);
 
   // Derived Statistics
   const stats = useMemo(() => {
@@ -566,7 +553,7 @@ export default function IncidentsPage() {
         normal: item.normal,
         incident: item.incident,
       }));
-  }, [entries, incidents, caseType, timeType, customVal]);
+  }, [entries, incidents, caseType, timeType, customVal, calculateRange]);
 
   // IP Details modal calculator
   const getIpDetails = (ip: string) => {
@@ -654,55 +641,9 @@ export default function IncidentsPage() {
     <div className="min-h-screen bg-surface text-on-surface selection:bg-primary/30 selection:text-primary flex">
       <div className="flex flex-1 flex-col overflow-x-hidden">
         {/* Navigation Bar */}
-        <nav className="sticky top-0 z-50 flex h-16 w-full items-center justify-between border-b border-outline-variant/15 bg-background px-6 font-sans font-medium tracking-tight">
-          <div className="flex items-center gap-8">
-            <span className="text-xl font-bold tracking-tighter text-primary">Log Curator</span>
-            <div className="hidden gap-6 md:flex">
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/">
-                {t("navbar.dashboard")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/analytics">
-                {t("navbar.analytics")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/streams">
-                {t("navbar.streams")}
-              </a>
-              <a className="border-b-2 border-primary pb-1 text-primary transition-colors hover:bg-surface-container-high/40" href="/incidents">
-                {t("navbar.incidents")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/firewall">
-                {t("navbar.firewall")}
-              </a>
-              <a className="text-on-surface-variant/70 transition-colors hover:bg-surface-container-high/40 hover:text-on-surface" href="/settings">
-                {t("navbar.settings")}
-              </a>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-4">
-            {refreshing && <span className="text-primary animate-pulse text-xs font-mono">{language === "vi" ? "ĐỒNG BỘ..." : "SYNCING..."}</span>}
-            <div className="relative hidden lg:block">
-              <SearchOutlined className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-[#A1A1AA]" />
-              <input
-                className="w-72 rounded-xl border border-outline-variant/40 bg-surface-container-lowest/90 py-2 pl-10 pr-4 text-sm font-mono text-on-surface placeholder:text-[#8b919f] focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/30"
-                placeholder={t("navbar.search")}
-                type="text"
-                value={filter}
-                onChange={(event) => setFilter(event.target.value)}
-              />
-            </div>
-            <button className="rounded-xl p-2 text-[#A1A1AA] transition-colors hover:bg-[#353535]/40" type="button">
-              <BellOutlined className="text-base" />
-            </button>
-            <button className="rounded-xl p-2 text-[#A1A1AA] transition-colors hover:bg-[#353535]/40" type="button">
-              <CodeOutlined className="text-base" />
-            </button>
-            <NavbarAuthArea />
-          </div>
-        </nav>
 
         {/* Main Content */}
-        <main className="px-6 pb-20 pt-10">
+        <main aria-busy={loading || refreshing} className="px-6 pb-20 pt-10">
           <div className="mx-auto max-w-7xl space-y-6">
             <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
               <div>
@@ -715,6 +656,9 @@ export default function IncidentsPage() {
 
               {/* Timeframe selector */}
               <div className="flex flex-wrap items-center gap-3">
+                <input type="search" value={filter} placeholder={t("navbar.search")} aria-label={t("navbar.search")}
+                  onChange={e => { setFilter(e.target.value); setWatchlistPage(1); }}
+                  className="rounded-lg border border-outline/30 bg-surface-container-high px-3 py-2 text-sm" />
                 <select
                   value={caseType}
                   onChange={(e) => setCaseType(e.target.value as "current" | "relative" | "custom")}
@@ -727,7 +671,7 @@ export default function IncidentsPage() {
 
                 <select
                   value={timeType}
-                  onChange={(e) => setTimeType(e.target.value as "day" | "week" | "month")}
+                  onChange={(e) => setTimeType(e.target.value as typeof timeType)}
                   className="rounded-lg border border-outline/30 bg-surface-container-high px-3 py-2 text-xs font-semibold uppercase tracking-wide text-on-surface transition-colors hover:bg-surface-container-high/70 cursor-pointer focus:outline-none focus:ring-1 focus:ring-primary/50 font-sans"
                 >
                   <option value="day" className="bg-surface font-sans">{t("streams.timeDay")}</option>
@@ -857,7 +801,7 @@ export default function IncidentsPage() {
                     <div className="flex gap-2">
                       <select
                         value={severityFilter}
-                        onChange={(e) => setSeverityFilter(e.target.value as any)}
+                        onChange={(e) => setSeverityFilter(e.target.value as typeof severityFilter)}
                         className="rounded-lg border border-outline/30 bg-surface-container-high px-3 py-1.5 text-xs text-on-surface font-sans"
                       >
                         <option value="all">{t("incidents.table.all")}</option>
@@ -1015,7 +959,7 @@ export default function IncidentsPage() {
       </div>
 
       {/* Persistent Sidebar */}
-      <DashboardSidebar />
+
 
       {/* IP Incident Details Modal */}
       {selectedIp && (() => {
@@ -1216,7 +1160,7 @@ export default function IncidentsPage() {
                 </label>
                 <select
                   value={actionInput}
-                  onChange={(e) => setActionInput(e.target.value as any)}
+                  onChange={(e) => setActionInput(e.target.value as typeof actionInput)}
                   className="w-full rounded-xl border border-outline/30 bg-surface-container-low px-4 py-2.5 text-sm font-semibold text-on-surface focus:outline-none focus:ring-1 focus:ring-primary"
                 >
                   <option value="BLOCK" className="font-semibold">{language === "vi" ? "Chặn hoàn toàn" : "Block Completely"}</option>

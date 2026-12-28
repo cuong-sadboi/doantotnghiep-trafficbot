@@ -91,7 +91,7 @@ export default function LoginPage() {
       try {
         const authData = await loginWithGoogle(response.credential);
         saveAccessToken(authData.accessToken);
-        router.push('/');
+        router.push(authData.user.role === 'admin' ? '/streams' : '/analytics');
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Google sign-in failed';
         setError(message);
@@ -124,7 +124,7 @@ export default function LoginPage() {
     try {
       const authData = await login({ email, password });
       saveAccessToken(authData.accessToken);
-      router.push('/');
+      router.push(authData.user.role === 'admin' ? '/streams' : '/analytics');
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Login failed';
       setError(message);
@@ -135,11 +135,11 @@ export default function LoginPage() {
 
   return (
     <div className="auth-shell auth-dark flex items-center justify-center px-4 py-16">
-      <Script
+      {googleClientId && <Script
         src="https://accounts.google.com/gsi/client"
         strategy="afterInteractive"
         onLoad={() => setIsGoogleScriptReady(true)}
-      />
+      />}
 
       <div className="auth-card w-full max-w-md p-8 sm:p-10">
         <div className="mb-6">
@@ -178,11 +178,7 @@ export default function LoginPage() {
             />
           </div>
 
-          <div className="text-right">
-            <Link className="auth-link text-sm" href="/forgot-password">
-              Quên mật khẩu?
-            </Link>
-          </div>
+
 
           {error && <p className="auth-error">{error}</p>}
 
@@ -195,11 +191,11 @@ export default function LoginPage() {
           </button>
         </form>
 
-        <div className="my-6 flex items-center gap-3 text-xs uppercase tracking-[0.3em] text-slate-400">
+        {googleClientId && <div className="my-6 flex items-center gap-3 text-xs uppercase tracking-[0.3em] text-slate-400">
           <div className="h-px flex-1 bg-slate-200" />
           <span>Hoặc</span>
           <div className="h-px flex-1 bg-slate-200" />
-        </div>
+        </div>}
 
         {googleClientId ? (
           <div className="mx-auto w-full max-w-[320px]">
@@ -219,11 +215,7 @@ export default function LoginPage() {
               />
             </div>
           </div>
-        ) : (
-          <p className="auth-error">
-            Thiếu NEXT_PUBLIC_GOOGLE_CLIENT_ID trên frontend.
-          </p>
-        )}
+        ) : null}
 
         <p className="mt-8 text-center text-sm text-slate-600">
           Chưa có tài khoản?{' '}

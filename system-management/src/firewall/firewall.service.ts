@@ -19,24 +19,24 @@ export class FirewallService {
 
   private async syncRulesToWebhook(): Promise<void> {
     const webhookUrl = this.configService.get<string>('FIREWALL_WEBHOOK_URL');
-    const webhookToken = this.configService.get<string>('FIREWALL_WEBHOOK_TOKEN');
+    const webhookToken = this.configService.get<string>(
+      'FIREWALL_WEBHOOK_TOKEN',
+    );
 
-    if (!webhookUrl) {
-      this.logger.warn('FIREWALL_WEBHOOK_URL is not configured. Webhook sync skipped.');
-      return;
-    }
+    if (!webhookUrl || !webhookToken?.trim()) return;
 
     try {
-      this.logger.log(`Syncing firewall rules to webhook: ${webhookUrl}`);
       const rules = await this.blockedIpRepository.find({
         order: { createdAt: 'DESC' },
       });
 
       const now = new Date();
-      const activeRules = rules.filter(r => !r.expiresAt || r.expiresAt > now);
+      const activeRules = rules.filter(
+        (r) => !r.expiresAt || r.expiresAt > now,
+      );
 
       const payload = {
-        rules: activeRules.map(r => ({
+        rules: activeRules.map((r) => ({
           ip: r.ip,
           action: r.action,
           reason: r.reason,
@@ -47,17 +47,20 @@ export class FirewallService {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
       };
-      if (webhookToken) {
-        headers['X-Firewall-Token'] = webhookToken;
-      }
+      headers['X-Firewall-Token'] = webhookToken.trim();
 
       await firstValueFrom(
-        this.httpService.post(webhookUrl, payload, { headers, timeout: 5000 })
+        this.httpService.post(webhookUrl, payload, {
+          headers,
+          timeout: 5000,
+          maxRedirects: 0,
+        }),
       );
-      this.logger.log(`Successfully synced ${activeRules.length} rules to Django client.`);
-    } catch (err: any) {
-      const msg = err?.response?.data?.error ?? err?.response?.data?.message ?? err?.message;
-      this.logger.error(`Failed to sync firewall rules to Django client: ${msg}`);
+      this.logger.log(
+        `Successfully synced ${activeRules.length} rules to Django client.`,
+      );
+    } catch {
+      this.logger.error('Failed to sync firewall rules to Django client');
     }
   }
 
@@ -68,8 +71,10 @@ export class FirewallService {
     durationHours?: number,
     requestsPerMinute?: number,
   ): Promise<BlockedIp> {
-    this.logger.log(`Creating firewall rule: IP=${ip}, action=${action}, durationHours=${durationHours}`);
-    
+    this.logger.log(
+      `Creating firewall rule: IP=${ip}, action=${action}, durationHours=${durationHours}`,
+    );
+
     // Clean up expired rules first
     await this.cleanupExpiredRules();
 
@@ -84,23 +89,25 @@ export class FirewallService {
       rule.action = action;
       rule.reason = reason ?? rule.reason;
       rule.expiresAt = expiresAt;
-      rule.requestsPerMinute = action === FirewallAction.RATE_LIMIT ? (requestsPerMinute ?? 60) : null;
+      rule.requestsPerMinute =
+        action === FirewallAction.RATE_LIMIT ? (requestsPerMinute ?? 60) : null;
     } else {
       rule = this.blockedIpRepository.create({
         ip,
         action,
         reason: reason ?? 'Manual block by admin',
         expiresAt,
-        requestsPerMinute: action === FirewallAction.RATE_LIMIT ? (requestsPerMinute ?? 60) : null,
+        requestsPerMinute:
+          action === FirewallAction.RATE_LIMIT
+            ? (requestsPerMinute ?? 60)
+            : null,
       });
     }
 
     const saved = await this.blockedIpRepository.save(rule);
-    
+
     // Trigger background webhook sync
-    void this.syncRulesToWebhook().catch((err) => {
-      this.logger.error(`Error in background webhook sync: ${err.message}`);
-    });
+    void this.syncRulesToWebhook();
 
     return saved;
   }
@@ -118,9 +125,7 @@ export class FirewallService {
     const affected = (result.affected ?? 0) > 0;
     if (affected) {
       // Trigger background webhook sync
-      void this.syncRulesToWebhook().catch((err) => {
-        this.logger.error(`Error in background webhook sync: ${err.message}`);
-      });
+      void this.syncRulesToWebhook();
     }
     return affected;
   }
@@ -134,21 +139,34 @@ export class FirewallService {
   }> {
     const rule = await this.blockedIpRepository.findOne({ where: { ip } });
     if (!rule) {
-      return { blocked: false, action: null, reason: null, requestsPerMinute: null, expiresAt: null };
+      return {
+        blocked: false,
+        action: null,
+        reason: null,
+        requestsPerMinute: null,
+        expiresAt: null,
+      };
     }
 
     const now = new Date();
     if (rule.expiresAt && rule.expiresAt < now) {
       // Rule expired, delete it asynchronously
-      void this.blockedIpRepository.delete({ id: rule.id }).then(() => {
-        // Trigger sync when a rule is auto-deleted on check
-        void this.syncRulesToWebhook().catch((err) => {
-          this.logger.error(`Error in background webhook sync after auto-delete: ${err.message}`);
+      void this.blockedIpRepository
+        .delete({ id: rule.id })
+        .then(() => {
+          // Trigger sync when a rule is auto-deleted on check
+          void this.syncRulesToWebhook();
+        })
+        .catch(() => {
+          this.logger.error('Failed to delete expired rule');
         });
-      }).catch((err) => {
-        this.logger.error(`Failed to delete expired rule: ${err.message}`);
-      });
-      return { blocked: false, action: null, reason: null, requestsPerMinute: null, expiresAt: null };
+      return {
+        blocked: false,
+        action: null,
+        reason: null,
+        requestsPerMinute: null,
+        expiresAt: null,
+      };
     }
 
     return {
@@ -167,14 +185,14 @@ export class FirewallService {
         expiresAt: LessThan(now),
       });
       if (result.affected && result.affected > 0) {
-        this.logger.log(`Cleaned up ${result.affected} expired firewall rules.`);
+        this.logger.log(
+          `Cleaned up ${result.affected} expired firewall rules.`,
+        );
         // Trigger background webhook sync
-        void this.syncRulesToWebhook().catch((err) => {
-          this.logger.error(`Error in background webhook sync after cleanup: ${err.message}`);
-        });
+        void this.syncRulesToWebhook();
       }
-    } catch (err: any) {
-      this.logger.error(`Error cleaning up expired rules: ${err?.message}`);
+    } catch {
+      this.logger.error('Error cleaning up expired rules');
     }
   }
 }

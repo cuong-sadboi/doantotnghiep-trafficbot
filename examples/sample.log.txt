@@ -1,0 +1,6 @@
+192.0.2.8 - - [12/Jun/2026:10:00:00 +0700] "GET /home HTTP/1.1" 200 984 "-" "ExampleBrowser/1"
+192.0.2.8 - - [12/Jun/2026:10:00:40 +0700] "GET /products HTTP/1.1" 200 2163 "-" "ExampleBrowser/1"
+192.0.2.8 - - [12/Jun/2026:10:01:22 +0700] "GET /faq HTTP/1.1" 200 1211 "-" "ExampleBrowser/1"
+198.51.100.12 - - [12/Jun/2026:10:02:00 +0700] "GET /robots.txt HTTP/1.1" 200 180 "-" "ExampleBot/1"
+198.51.100.12 - - [12/Jun/2026:10:02:00 +0700] "GET /offers HTTP/1.1" 200 680 "-" "ExampleBot/1"
+198.51.100.12 - - [12/Jun/2026:10:02:01 +0700] "GET /offers HTTP/1.1" 200 680 "-" "ExampleBot/1"

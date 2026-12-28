@@ -1,22 +1,24 @@
+import { Access } from '../auth/access';
 import { Controller, Post, Body, Get } from '@nestjs/common';
-import { AiService, PredictDto } from './ai.service.js';
+import { AiService, PredictDto } from './ai.service';
 
+@Access('viewer')
 @Controller('ai')
 export class AiController {
   constructor(private readonly aiService: AiService) {}
 
   @Post('predict')
-  async predict(@Body() data: PredictDto) {
+  predict(@Body() data: PredictDto) {
     return this.aiService.predict(data);
   }
 
   @Post('analyze-logs')
-  async analyzeLogs(@Body('logText') logText: string) {
+  analyzeLogs(@Body('logText') logText: string) {
     return this.aiService.analyzeRawLogs(logText);
   }
 
   @Get('model-info')
-  async getModelInfo() {
+  getModelInfo() {
     return this.aiService.getModelInfo();
   }
 }

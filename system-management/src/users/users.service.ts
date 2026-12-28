@@ -1,12 +1,15 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { User } from './entities/user.entity';
 
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+import { UUID_REGEX, validateUserFields } from './validation';
 
 @Injectable()
 export class UsersService {
@@ -16,7 +19,7 @@ export class UsersService {
   ) {}
 
   async create(createUserDto: CreateUserDto) {
-    this.validateCreatePayload(createUserDto);
+    validateUserFields(createUserDto);
 
     const created = this.userRepository.create({
       name: createUserDto.name.trim(),
@@ -47,8 +50,16 @@ export class UsersService {
 
   async update(id: string, updateUserDto: UpdateUserDto) {
     this.assertUuid(id);
-    this.validateUpdatePayload(updateUserDto);
-
+    validateUserFields(updateUserDto, true);
+    const fields = Object.keys(updateUserDto);
+    if (
+      !fields.length ||
+      fields.some(
+        (field) => !['name', 'age', 'email', 'isActive'].includes(field),
+      )
+    ) {
+      throw new BadRequestException('Invalid fields for update');
+    }
     const payload: UpdateUserDto = { ...updateUserDto };
     if (payload.name) {
       payload.name = payload.name.trim();
@@ -82,44 +93,6 @@ export class UsersService {
   private assertUuid(id: string) {
     if (!UUID_REGEX.test(id)) {
       throw new BadRequestException('Invalid user id');
-    }
-  }
-
-  private validateCreatePayload(dto: CreateUserDto) {
-    if (!dto.name?.trim()) {
-      throw new BadRequestException('name is required');
-    }
-
-    if (
-      dto.age !== undefined &&
-      (typeof dto.age !== 'number' || Number.isNaN(dto.age))
-    ) {
-      throw new BadRequestException('age must be a number');
-    }
-
-    if (!dto.email?.trim()) {
-      throw new BadRequestException('email is required');
-    }
-  }
-
-  private validateUpdatePayload(dto: UpdateUserDto) {
-    if (Object.keys(dto).length === 0) {
-      throw new BadRequestException('update payload is empty');
-    }
-
-    if (dto.name !== undefined && !dto.name.trim()) {
-      throw new BadRequestException('name cannot be empty');
-    }
-
-    if (
-      dto.age !== undefined &&
-      (typeof dto.age !== 'number' || Number.isNaN(dto.age))
-    ) {
-      throw new BadRequestException('age must be a number');
-    }
-
-    if (dto.email !== undefined && !dto.email.trim()) {
-      throw new BadRequestException('email cannot be empty');
     }
   }
 }

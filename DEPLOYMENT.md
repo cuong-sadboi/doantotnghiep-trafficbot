@@ -1,0 +1,12 @@
+# Deploying Log Curator
+
+1. Revoke previously published credentials at the provider. Replace JWT_SECRET with at least 32 random characters. Existing sessions will expire. Reset or disable the old public demo account. Use separate credentials for the database, collector and webhook. Review old log data and previous repository history separately.
+2. Keep Flask and MySQL private. Build AI-service with its Dockerfile and verify /health. Use a production WSGI server when exposing a service outside the Compose development network.
+3. Build system-management with its Dockerfile. Set MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD, MYSQL_DATABASE and AI_SERVICE_URL. Verify the database schema before rollout. Keep MYSQL_SYNCHRONIZE=false on existing databases. The legacy stream_ingest_state.apiToken column is nullable. Clear old stored values after rotating keys and checking the affected instance.
+4. Set JWT_SECRET, JWT_EXPIRES_IN, CORS_ORIGIN and ADMIN_USER_IDS in the backend environment. List trusted account UUIDs only. Confirm GET /health and sign in before enabling integrations.
+5. For PythonAnywhere, set STREAM_SOURCE_URL to the HTTPS /user/<account>/files/var/log/<file>.log URL at www.pythonanywhere.com, STREAM_SOURCE_KEY to a site-specific ID and STREAM_API_TOKEN to the replacement token. Polling is optional. Runtime edits to connection settings last until restart. Use a minimum 5,000 ms interval. Polling reads a file of at most 8 MiB per request, with up to 16 MiB decompressed. Rotate logs before they reach these limits.
+6. If using the Go collector, set BACKEND_URL to the private backend origin and set two independent keys. INGEST_SERVICE_KEY is shared with NestJS. GO_COLLECTOR_KEY is shared with the log shipper. Use API_ADDR to override the default port 8080.
+7. Flask firewall clients require FIREWALL_SERVICE_KEY. Django webhook delivery requires FIREWALL_WEBHOOK_TOKEN and FIREWALL_WEBHOOK_URL. Use unique keys of at least 32 characters for each integration.
+8. Build admin-web/traffic-bot-system with NEXT_PUBLIC_API_BASE_URL set to the HTTPS backend origin at build time. Verify /demo without credentials, then check /analytics as a viewer and /streams as an admin. Use only synthetic data for public demonstrations.
+
+For a rollback, keep the previous deploy available and retain the rotated credentials. Never restore published secrets. No automatic migration, credential revocation or production deployment runs from this repository.

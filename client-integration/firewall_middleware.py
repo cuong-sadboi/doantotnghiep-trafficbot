@@ -1,3 +1,5 @@
+import os
+from html import escape
 import time
 import requests
 from flask import request, Response
@@ -11,6 +13,9 @@ class FirewallMiddleware:
         """
         self.backend_url = backend_url.rstrip('/')
         self.cache_ttl = cache_ttl
+        self.service_key = os.environ.get("FIREWALL_SERVICE_KEY", "")
+        if len(self.service_key) < 32:
+            raise ValueError("Set FIREWALL_SERVICE_KEY before enabling the middleware")
         
         # Cache trạng thái IP: { ip: { "blocked": bool, "action": str, "rpm": int, "cached_at": float } }
         self.ip_status_cache = {}
@@ -22,10 +27,7 @@ class FirewallMiddleware:
         """
         Lấy địa chỉ IP thật của Client (hỗ trợ đọc qua header X-Forwarded-For trên Cloud/Proxy)
         """
-        x_forwarded_for = request.headers.get('X-Forwarded-For')
-        if x_forwarded_for:
-            # X-Forwarded-For có thể chứa chuỗi các IP đi qua proxy, IP đầu tiên là IP thật của Client
-            return x_forwarded_for.split(',')[0].strip()
+        # Only use a client address resolved by a trusted server/proxy.
         return request.remote_addr
 
     def query_backend_status(self, ip):
@@ -37,6 +39,8 @@ class FirewallMiddleware:
             response = requests.get(
                 f"{self.backend_url}/firewall/check",
                 params={"ip": ip},
+                headers={"Authorization": f"Bearer {self.service_key}"},
+                allow_redirects=False,
                 timeout=2.0
             )
             if response.status_code == 200:
@@ -130,8 +134,8 @@ class FirewallMiddleware:
                     <h1>Mất Quyền Truy Cập</h1>
                     <p>Địa chỉ IP của bạn đã tạm thời bị chặn khỏi hệ thống của chúng tôi bởi lớp bảo vệ an ninh Firewall.</p>
                     <div class="meta">
-                        <strong>IP của bạn:</strong> {ip}<br>
-                        <strong>Nguyên nhân:</strong> {reason}
+                        <strong>IP của bạn:</strong> {escape(ip)}<br>
+                        <strong>Nguyên nhân:</strong> {escape(reason)}
                     </div>
                 </div>
             </body>
@@ -160,7 +164,7 @@ class FirewallMiddleware:
                     <div class="container">
                         <h1>Truy Cập Quá Nhanh</h1>
                         <p>Bạn đã gửi quá nhiều yêu cầu truy cập trong thời gian ngắn. Vui lòng làm chậm lại và thử lại sau ít phút.</p>
-                        <p style="font-size: 0.8rem; color: #64748b;">Giới hạn tần suất: {max_rpm} RPM | IP: {ip}</p>
+                        <p style="font-size: 0.8rem; color: #64748b;">Giới hạn tần suất: {max_rpm} RPM | IP: {escape(ip)}</p>
                     </div>
                 </body>
                 </html>
