@@ -47,7 +47,9 @@ import { FirewallModule } from './firewall/firewall.module';
           password,
           database,
           autoLoadEntities: true,
+          // Render uses a pre-provisioned schema. Ignore stale bootstrap flags.
           synchronize:
+            configService.get<string>('RENDER') !== 'true' &&
             configService.get<string>('MYSQL_SYNCHRONIZE') === 'true',
           logging: configService.get<string>('MYSQL_LOGGING') === 'true',
         };
