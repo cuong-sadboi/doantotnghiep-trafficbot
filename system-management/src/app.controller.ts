@@ -12,7 +12,8 @@ export class AppController {
     const sha = process.env.RENDER_GIT_COMMIT;
     return {
       status: 'ok',
-      revision: sha && /^[a-f0-9]{40}$/i.test(sha) ? sha.slice(0, 8) : undefined,
+      revision:
+        sha && /^[a-f0-9]{40}$/i.test(sha) ? sha.slice(0, 8) : undefined,
     };
   }
 
