@@ -19,6 +19,10 @@ const input = 'mt-2 w-full rounded-xl border border-outline/30 bg-surface-contai
 
 function StreamDialog({ dismiss }: { dismiss: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const tokenInput = useRef<HTMLInputElement>(null);
+  function clearToken() {
+    if (tokenInput.current) tokenInput.current.value = '';
+  }
   const { language, t } = useLanguage();
   const vi = language === 'vi';
   const [state, setState] = useState<'idle' | 'saving' | 'done' | 'error'>('idle');
@@ -34,6 +38,11 @@ function StreamDialog({ dismiss }: { dismiss: () => void }) {
     if (saving || done) return;
     const form = event.currentTarget;
     const values = new FormData(form);
+    const apiToken = String(values.get('apiToken')).trim();
+    if (!apiToken) {
+      setState('error');
+      return;
+    }
     setState('saving');
     try {
       const response = await authorizedFetch('/streams/config', {
@@ -42,10 +51,11 @@ function StreamDialog({ dismiss }: { dismiss: () => void }) {
         body: JSON.stringify({
           sourceKey: String(values.get('sourceKey')).trim() || undefined,
           sourceUrl: String(values.get('sourceUrl')).trim(),
-          apiToken: String(values.get('apiToken')).trim(),
+          apiToken,
         }),
       });
-      if (!response.ok) throw new Error();
+      if (!response.ok || !(await response.json()).success) throw new Error();
+      window.dispatchEvent(new Event('stream-config-changed'));
       form.reset();
       setState('done');
     } catch {
@@ -64,18 +74,21 @@ function StreamDialog({ dismiss }: { dismiss: () => void }) {
         <button disabled={saving} onClick={dismiss} aria-label={vi ? 'Đóng' : 'Close'}><CloseOutlined /></button>
       </div>
       {done ? <div className="space-y-4">
-        <p role="status">{vi ? 'Đã lưu cấu hình và khởi động đồng bộ.' : 'Configuration saved. Sync started.'}</p>
+        <p role="status">{vi ? 'Đã lưu cấu hình trên máy chủ. Kiểm tra nguồn ở mục Đồng bộ trong Cài đặt.' : 'Server settings saved. Check the source under Sync in Settings.'}</p>
         <Link href="/streams" onClick={dismiss} className={action}>{t('navbar.streams')}</Link>
       </div> : <form onSubmit={submit} autoComplete="off" className="space-y-4 text-sm">
+        <p className="text-xs text-on-surface-variant">{vi
+          ? 'Nguồn trên máy chủ. Nhập URL HTTPS của tệp trong /var/log/ trên PythonAnywhere và token mới cho nguồn này.'
+          : 'Server source. Enter a PythonAnywhere HTTPS log URL under /var/log/ and a new token for this source.'}</p>
         <label className="block">{t('settings.streamForm.sourceKey')}
-          <input className={input} name="sourceKey" maxLength={64} placeholder="pythonanywhere" />
+          <input className={input} name="sourceKey" onChange={clearToken} maxLength={64} placeholder="pythonanywhere" />
         </label>
         <label className="block">{t('settings.streamForm.sourceUrl')}
-          <input className={input} name="sourceUrl" type="url" required maxLength={2048}
+          <input className={input} name="sourceUrl" onChange={clearToken} type="url" required maxLength={2048}
             placeholder="https://www.pythonanywhere.com/user/username/files/var/log/username.pythonanywhere.com.access.log" />
         </label>
         <label className="block">{t('settings.streamForm.apiToken')} *
-          <input className={input} name="apiToken" type="password" required maxLength={256} autoComplete="new-password" />
+          <input className={input} name="apiToken" ref={tokenInput} type="password" required maxLength={256} autoComplete="new-password" />
         </label>
         <p className="text-xs text-on-surface-variant">{vi
           ? 'Token nhập ở đây chỉ có hiệu lực đến khi máy chủ khởi động lại.'

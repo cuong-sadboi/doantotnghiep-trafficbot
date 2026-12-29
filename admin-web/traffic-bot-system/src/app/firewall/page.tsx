@@ -12,6 +12,11 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLanguage } from "@/context/LanguageContext";
 import { useWorkspaceApi } from "@/components/WorkspaceMode";
 
+interface Delivery {
+  status: "disabled" | "pending" | "delivered" | "failed";
+  lastDeliveredAt: string | null;
+}
+
 interface BlockedIpRule {
   id: string;
   ip: string;
@@ -29,6 +34,29 @@ export default function FirewallPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [delivery, setDelivery] = useState<Delivery | null>(null);
+  const [sending, setSending] = useState(false);
+  const vi = language === "vi";
+  const deliveryLabel = {
+    disabled: vi ? "Chưa cấu hình webhook Django." : "Django webhook is disabled.",
+    pending: vi ? "Đang chờ website xác nhận." : "Awaiting a response from the site.",
+    delivered: vi ? "Website đã nhận bộ quy tắc." : "The site acknowledged the rule set.",
+    failed: vi ? "Không chuyển được bộ quy tắc đến website." : "Delivery to the site failed.",
+  };
+
+  async function retryDelivery() {
+    if (local || sending) return;
+    setSending(true);
+    try {
+      const response = await request("/firewall/delivery", {method: "POST"});
+      setDelivery(response.ok ? await response.json() : null);
+    } catch {
+      setDelivery(null);
+    } finally {
+      setSending(false);
+    }
+  }
 
   // Form states
   const [ipInput, setIpInput] = useState("");
@@ -57,13 +85,17 @@ export default function FirewallPage() {
       }
       const data = (await response.json()) as BlockedIpRule[];
       setRules(data);
+      if (!local) {
+        const result = await request("/firewall/delivery").catch(() => null);
+        setDelivery(result?.ok ? await result.json() : null);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "An error occurred.");
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [language, request]);
+  }, [language, request, local]);
 
   useEffect(() => {
     fetchRules(true);
@@ -99,7 +131,7 @@ export default function FirewallPage() {
         throw new Error(body?.message || (language === "vi" ? "Lỗi khi áp dụng quy tắc chặn." : "Failed to apply firewall rule."));
       }
 
-      setFormSuccess(local ? (language === "vi" ? "Đã lưu quy tắc trong tab này." : "Rule saved in this tab.") : t("firewall.form.success"));
+      setFormSuccess(local ? (language === "vi" ? "Đã lưu quy tắc trong tab này." : "Rule saved in this tab.") : (vi ? "Đã lưu quy tắc trên máy chủ." : "Rule saved on the server."));
       setIpInput("");
       setReasonInput("");
       fetchRules(false);
@@ -180,6 +212,18 @@ export default function FirewallPage() {
               </div>
             </div>
 
+            {!local && <section className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-outline-variant/30 bg-surface-container-low p-4 text-sm">
+              <div role="status">
+                <p className={delivery?.status === "failed" ? "text-error" : "text-primary"}>
+                  {delivery ? deliveryLabel[delivery.status] : (vi ? "Chưa xác định được trạng thái webhook." : "Webhook status unavailable.")}
+                </p>
+                {delivery?.lastDeliveredAt && <p>{vi ? "Xác nhận gần nhất" : "Last acknowledgment"} · {new Date(delivery.lastDeliveredAt).toLocaleString(vi ? "vi-VN" : "en-US")}</p>}
+                <p className="text-on-surface-variant">{vi ? "Website cần bật middleware để thực thi các quy tắc đã lưu." : "The monitored site needs active middleware to enforce saved rules."}</p>
+              </div>
+              {delivery?.status !== "disabled" && <button type="button" disabled={sending} onClick={retryDelivery} className="rounded-xl bg-primary px-4 py-2 font-semibold text-on-primary disabled:opacity-50">
+                <SyncOutlined spin={sending} /> {vi ? "Gửi lại quy tắc" : "Resend rules"}
+              </button>}
+            </section>}
             {/* KPI Cards */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div className="rounded-xl border border-outline-variant/10 bg-surface-container-low p-5">

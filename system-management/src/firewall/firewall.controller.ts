@@ -17,6 +17,16 @@ import { FirewallAction } from './entities/blocked-ip.entity';
 export class FirewallController {
   constructor(private readonly firewallService: FirewallService) {}
 
+  @Get('delivery')
+  delivery() {
+    return this.firewallService.getDeliveryStatus();
+  }
+
+  @Post('delivery')
+  retryDelivery() {
+    return this.firewallService.retryDelivery();
+  }
+
   @Get('rules')
   getRules() {
     return this.firewallService.getRules();

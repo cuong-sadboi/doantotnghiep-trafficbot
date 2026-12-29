@@ -1,37 +1,85 @@
+"""Django endpoint for authenticated Log Curator snapshots."""
+import hmac
 import json
+import logging
 import os
-from django.http import JsonResponse, HttpResponseForbidden
-from django.views.decorators.csrf import csrf_exempt
-from django.conf import settings
+import tempfile
+from datetime import datetime, timezone
+from ipaddress import ip_address
+from pathlib import Path
 
-# Đường dẫn lưu file JSON chứa các IP bị chặn (nằm ở thư mục gốc của Django dự án)
-BLOCKED_IPS_FILE = os.path.join(settings.BASE_DIR, 'blocked_ips.json')
+from django.conf import settings
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+
+logger = logging.getLogger(__name__)
+
+
+def snapshot_path():
+    configured = getattr(settings, "FIREWALL_BLOCKED_IPS_FILE", None)
+    return Path(configured) if configured else Path(settings.BASE_DIR) / "blocked_ips.json"
+
+
+def clean_rules(rules):
+    if not isinstance(rules, list):
+        raise ValueError("Expected rules array")
+    now = datetime.now(timezone.utc)
+    active = []
+    for rule in rules:
+        if not isinstance(rule, dict) or not isinstance(rule.get("ip"), str):
+            raise ValueError("Invalid rule")
+        ip = str(ip_address(rule["ip"]))
+        action = rule["action"]
+        if action not in ("BLOCK", "RATE_LIMIT"):
+            raise ValueError("Invalid action")
+        rpm = rule.get("requestsPerMinute")
+        if action == "RATE_LIMIT" and (type(rpm) is not int or rpm <= 0):
+            raise ValueError("Invalid rate")
+        reason = rule.get("reason")
+        if reason is not None and not isinstance(reason, str):
+            raise ValueError("Invalid reason")
+        # Require explicit null for permanent rules. A missing expiry from an
+        # outdated sender must not turn a temporary decision into a permanent one.
+        expires = rule["expiresAt"]
+        if expires is not None:
+            if not isinstance(expires, str):
+                raise ValueError("Invalid expiry")
+            deadline = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+            if deadline.tzinfo is None:
+                raise ValueError("Expected timezone")
+            if deadline <= now:
+                continue
+        active.append({"ip": ip, "action": action, "requestsPerMinute": rpm,
+                       "reason": reason, "expiresAt": expires})
+    return active
+
 
 @csrf_exempt
 def firewall_webhook(request):
-    """
-    Webhook tiếp nhận đồng bộ danh sách IP bị chặn từ NestJS Backend (Render)
-    """
-    if request.method != 'POST':
-        return JsonResponse({"error": "Method not allowed"}, status=405)
-        
-    # Lấy token bảo mật từ header để kiểm tra tính hợp lệ
-    token = request.headers.get('X-Firewall-Token')
-    expected_token = getattr(settings, 'FIREWALL_WEBHOOK_TOKEN', None)
-    
-    if not expected_token or token != expected_token:
-        return HttpResponseForbidden("Unauthorized: Invalid or missing firewall token")
-        
+    if request.method != "POST":
+        return JsonResponse({"error": "POST required"}, status=405)
+    expected = getattr(settings, "FIREWALL_WEBHOOK_TOKEN", "")
+    token = request.headers.get("X-Firewall-Token", "")
+    if (not isinstance(expected, str) or len(expected) < 32
+            or not all(33 <= ord(c) <= 126 for c in expected)
+            or not hmac.compare_digest(token.encode(), expected.encode())):
+        return JsonResponse({"error": "Unauthorized"}, status=403)
     try:
-        data = json.loads(request.body)
-        rules = data.get("rules", [])
-        
-        # Ghi danh sách các luật chặn IP vào file JSON cục bộ
-        with open(BLOCKED_IPS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(rules, f, indent=4)
-            
-        print(f"[FirewallWebhook] Đồng bộ thành công {len(rules)} quy tắc chặn từ backend.")
-        return JsonResponse({"success": True, "message": f"Successfully updated {len(rules)} rules."})
-    except Exception as e:
-        print(f"[FirewallWebhook] Lỗi xử lý webhook: {e}")
-        return JsonResponse({"error": str(e)}, status=400)
+        rules = clean_rules(json.loads(request.body)["rules"])
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return JsonResponse({"error": "Invalid firewall snapshot"}, status=400)
+
+    target = snapshot_path()
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=target.parent, delete=False) as stream:
+            pending = Path(stream.name)
+            json.dump(rules, stream)
+        os.replace(pending, target)
+    except OSError:
+        logger.exception("Firewall snapshot write failed")
+        if pending:
+            pending.unlink(missing_ok=True)
+        return JsonResponse({"error": "Unable to save firewall snapshot"}, status=503)
+    return JsonResponse({"success": True, "count": len(rules)})

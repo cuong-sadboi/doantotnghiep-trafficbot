@@ -47,6 +47,8 @@ interface StreamEntry {
 }
 
 interface StreamStatus {
+  ddosEnabled: boolean;
+  tokenConfigured: boolean;
   ml: null | { analyzedAt: string; total: number; bots_detected: number; requestCount: number };
   sourceKey: string;
   sourceUrl: string;
@@ -154,6 +156,8 @@ export default function StreamsPage() {
     }
   };
 
+  const [importing, setImporting] = useState(false);
+  const [importMessage, setImportMessage] = useState("");
   const [watchlistPage, setWatchlistPage] = useState(1);
   const [caseType, setCaseType] = useState<"all" | "current" | "relative" | "custom">(() => local && getLocalSource() === "file" ? "all" : "current");
   const [timeType, setTimeType] = useState<"day" | "week" | "month" | "year">("day");
@@ -304,6 +308,42 @@ export default function StreamsPage() {
       setRefreshing(false);
     }
   }, [caseType, timeType, customVal, calculateRange, request]);
+
+  async function importBatch(input: HTMLInputElement) {
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file || local || !status || importing) return;
+    const vi = language === "vi";
+    if (file.size > 40960) {
+      setImportMessage(vi ? "Tối đa 40 KiB mỗi lần nhập." : "Limit 40 KiB per import.");
+      return;
+    }
+    if (!window.confirm(vi
+      ? "Nhập tệp vào cơ sở dữ liệu dùng chung? Tệp sẽ được gửi đến máy chủ. Hãy loại bỏ thông tin nhạy cảm. Các quy tắc giới hạn tự động có thể áp dụng cho log mới."
+      : "Append this file to the shared database? Remove sensitive data first. Automatic rate limits may apply to recent entries.")) return;
+    setImporting(true);
+    setImportMessage("");
+    try {
+      const response = await request("/streams/import", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ logText: await file.text(), sourceKey: status.sourceKey }),
+      });
+      if (response.status === 400) {
+        setImportMessage(vi ? "Kiểm tra định dạng Nginx Combined và giới hạn 500 dòng." : "Check the Nginx Combined format and 500-line limit.");
+        return;
+      }
+      if (!response.ok) throw new Error();
+      const { accepted } = await response.json();
+      setImportMessage(vi ? `Đã lưu ${accepted} yêu cầu.` : `Stored ${accepted} requests.`);
+      setFilter("");
+      setCaseType("all");
+      await fetchStreamData(true, "all");
+    } catch {
+      setImportMessage(vi ? "Chưa xác nhận được kết quả. Làm mới danh sách trước khi thử lại." : "Import not confirmed. Refresh the list before retrying.");
+    } finally {
+      setImporting(false);
+    }
+  }
 
   useEffect(() => {
     const now = new Date();
@@ -899,6 +939,17 @@ export default function StreamsPage() {
               </div>
             </div>
 
+            {!local && status && <section className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-outline-variant/30 bg-surface-container-low p-5 text-sm">
+              <div>
+                <strong className="text-primary">{status.sourceKey}</strong> · {status.sourceUrl && status.tokenConfigured ? "PythonAnywhere" : (language === "vi" ? "Nhận log qua API hoặc tệp" : "API or file imports")}
+                <p className="text-on-surface-variant">{language === "vi" ? "Nginx Combined · tối đa 500 dòng, 40 KiB. Nhập lại cùng tệp sẽ tạo bản ghi trùng." : "Nginx Combined · up to 500 lines, 40 KiB. Importing the same file twice will duplicate entries."}</p>
+              </div>
+              <label className="cursor-pointer rounded-xl bg-primary px-4 py-2 font-semibold text-on-primary focus-within:ring-2">
+                {importing ? "…" : language === "vi" ? "Nhập log vào máy chủ" : "Import logs to server"}
+                <input type="file" className="sr-only" accept=".log,.txt,text/plain" disabled={importing} onChange={event => void importBatch(event.currentTarget)} />
+              </label>
+              {importMessage && <p role="status" className="w-full">{importMessage}</p>}
+            </section>}
             <section aria-label="Random Forest" className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-outline-variant/30 bg-surface-container-low p-5">
               <div>
                 <h2 className="font-semibold text-primary">Random Forest · {language === "vi" ? "Phân tích theo phiên" : "Session predictions"}</h2>

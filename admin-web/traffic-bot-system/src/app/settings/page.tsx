@@ -56,6 +56,10 @@ export default function SettingsPage() {
   const [sourceKey, setSourceKey] = useState("");
   const [sourceUrl, setSourceUrl] = useState("");
   const [apiToken, setApiToken] = useState("");
+  const vi = language === "vi";
+  const sourceReady = Boolean(status?.sourceUrl && status.tokenConfigured);
+  const needsToken = !sourceReady || sourceUrl.trim() !== status?.sourceUrl ||
+    Boolean(sourceKey.trim() && sourceKey.trim() !== status?.sourceKey);
   const [ddosEnabled, setDdosEnabled] = useState(false);
   const [ddosThreshold, setDdosThreshold] = useState(100);
   const [ddosLimitRpm, setDdosLimitRpm] = useState(60);
@@ -67,6 +71,7 @@ export default function SettingsPage() {
   const [savingConfig, setSavingConfig] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
+  const [statusError, setStatusError] = useState(false);
   const [configError, setConfigError] = useState<string | null>(null);
   const [configSuccess, setConfigSuccess] = useState(false);
   const [syncSuccess, setSyncSuccess] = useState(false);
@@ -75,9 +80,11 @@ export default function SettingsPage() {
 
   const fetchStreamStatus = useCallback(async () => {
     setLoadingStream(true);
+    setStatusError(false);
+    setApiToken("");
     try {
       const res = await request(`/streams/status`);
-      if (!res.ok) throw new Error(language === "vi" ? "Không thể tải trạng thái dòng dữ liệu." : "Unable to load stream status.");
+      if (!res.ok) throw new Error();
       const data = (await res.json()) as StreamStatus;
       setStatus(data);
       setSourceKey(data.sourceKey || "");
@@ -87,12 +94,13 @@ export default function SettingsPage() {
       setDdosThreshold(data.ddosThreshold ?? 100);
       setDdosLimitRpm(data.ddosLimitRpm ?? 60);
       setDdosLimitDuration(data.ddosLimitDuration ?? 24);
-    } catch (err) {
-      setConfigError(err instanceof Error ? err.message : "Unable to load stream status.");
+    } catch {
+      setStatus(null);
+      setStatusError(true);
     } finally {
       setLoadingStream(false);
     }
-  }, [language, request]);
+  }, [request]);
 
   const fetchAIInfo = useCallback(async () => {
     setLoadingAI(true);
@@ -114,8 +122,18 @@ export default function SettingsPage() {
   }, [language]);
 
   useEffect(() => {
-    fetchStreamStatus();
-  }, [fetchStreamStatus]);
+    void fetchStreamStatus();
+    if (local) return;
+    const onSourceChanged = () => {
+      setSyncSuccess(false);
+      setSyncError(null);
+      setConfigSuccess(false);
+      setConfigError(null);
+      void fetchStreamStatus();
+    };
+    window.addEventListener("stream-config-changed", onSourceChanged);
+    return () => window.removeEventListener("stream-config-changed", onSourceChanged);
+  }, [fetchStreamStatus, local]);
 
   useEffect(() => {
     if (activeTab === "ai" && !aiInfo) {
@@ -123,55 +141,98 @@ export default function SettingsPage() {
     }
   }, [activeTab, aiInfo, fetchAIInfo]);
 
+  function switchTab(next: typeof activeTab) {
+    if (activeTab === next) return;
+    setConfigSuccess(false);
+    setConfigError(null);
+    setSyncSuccess(false);
+    setSyncError(null);
+    setApiToken("");
+    setSourceUrl(status?.sourceUrl || "");
+    setSourceKey(status?.sourceKey || "");
+    setActiveTab(next);
+  }
+
   const handleConfigSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!local && (!sourceUrl || (!apiToken.trim() && !status?.tokenConfigured))) {
-      setConfigError(language === "vi" ? "Vui lòng điền đầy đủ URL và API Token." : "Please fill in both URL and API Token.");
+    if (!status || savingConfig || loadingStream) return;
+    setConfigSuccess(false);
+    const limitsOnly = activeTab === "ddos";
+    if (!limitsOnly && !local && (!sourceUrl.trim() || (needsToken && !apiToken.trim()))) {
+      setConfigError(vi ? "Hãy nhập URL và token mới cho nguồn này." : "Enter a URL and a new token for this source.");
       return;
     }
 
+    // Limit updates must never submit an unsaved source URL or token.
+    const payload = limitsOnly ? {
+      sourceKey: status.sourceKey,
+      sourceUrl: "",
+      ddosEnabled,
+      ddosThreshold,
+      ddosLimitRpm,
+      ddosLimitDuration,
+    } : {
+      sourceKey: sourceKey.trim() || undefined,
+      sourceUrl: local ? "" : sourceUrl.trim(),
+      apiToken: local ? undefined : apiToken.trim() || undefined,
+    };
+
     setSavingConfig(true);
     setConfigError(null);
-    setConfigSuccess(false);
-
     try {
-      const res = await request(`/streams/config`, {
+      const res = await request("/streams/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sourceUrl,
-          apiToken: apiToken.trim() || undefined,
-          sourceKey: sourceKey || undefined,
-          ddosEnabled,
-          ddosThreshold: Number(ddosThreshold),
-          ddosLimitRpm: Number(ddosLimitRpm),
-          ddosLimitDuration: Number(ddosLimitDuration),
-        }),
+        body: JSON.stringify(payload),
       });
-
-      if (!res.ok) throw new Error(language === "vi" ? "Lỗi khi cập nhật cấu hình stream từ Backend." : "Error updating stream config from Backend.");
-      setApiToken("");
+      if (res.status === 409) {
+        setConfigError(vi ? "Nguồn đang đồng bộ. Vui lòng thử lại sau." : "The stream is busy. Please retry shortly.");
+        return;
+      }
+      if (!res.ok || !(await res.json()).success) {
+        if (!local && !limitsOnly) {
+          setConfigError(vi ? "Không lưu được. Kiểm tra tên nguồn, URL, token và quyền đọc tệp PythonAnywhere." : "Could not save. Check the source key, URL, token and PythonAnywhere file access.");
+          return;
+        }
+        throw new Error();
+      }
       setConfigSuccess(true);
-      fetchStreamStatus();
-    } catch (err) {
-      setConfigError(err instanceof Error ? err.message : (language === "vi" ? "Có lỗi xảy ra khi lưu cấu hình." : "An error occurred while saving the configuration."));
+      await fetchStreamStatus();
+    } catch {
+      setConfigError(vi ? "Không thể lưu cấu hình. Kiểm tra thông tin và thử lại." : "Unable to save. Check the settings and try again.");
     } finally {
       setSavingConfig(false);
     }
   };
 
   const handleSync = async () => {
+    if (!status || syncing || loadingStream || (!local && !sourceReady)) return;
     setSyncing(true);
     setSyncError(null);
     setSyncSuccess(false);
-
     try {
-      const res = await request(`/streams/sync`, { method: "POST" });
-      if (!res.ok) throw new Error(language === "vi" ? "Đồng bộ log thất bại." : "Log synchronization failed.");
+      const res = await request("/streams/sync", { method: "POST" });
+      if (res.status === 409) {
+        setSyncError(vi ? "Nguồn đang đồng bộ. Vui lòng thử lại sau." : "The stream is busy. Please retry shortly.");
+        return;
+      }
+      if (!res.ok) {
+        if (!local && res.status === 400) await fetchStreamStatus();
+        throw new Error();
+      }
+      const result = await res.json();
+      if (local) {
+        if (!result.success) throw new Error();
+        await fetchStreamStatus();
+      } else {
+        if (!result.sourceUrl || !result.tokenConfigured || result.lastByteOffset == null) throw new Error();
+        setStatus(result);
+      }
       setSyncSuccess(true);
-      fetchStreamStatus();
-    } catch (err) {
-      setSyncError(err instanceof Error ? err.message : (language === "vi" ? "Có lỗi xảy ra khi đồng bộ." : "An error occurred during synchronization."));
+    } catch {
+      setSyncError(local
+        ? (vi ? "Không thể làm mới dữ liệu trong tab." : "Could not refresh local data.")
+        : (vi ? "Đồng bộ thất bại. Kiểm tra URL, quyền đọc log và token PythonAnywhere." : "Sync failed. Check the URL, log access and PythonAnywhere token."));
     } finally {
       setSyncing(false);
     }
@@ -204,7 +265,8 @@ export default function SettingsPage() {
             {/* Custom Tabs */}
             <div className="flex overflow-x-auto border-b border-outline-variant/15 gap-8">
               <button
-                onClick={() => { setConfigSuccess(false); setConfigError(null); setActiveTab("stream"); }}
+                disabled={savingConfig || syncing}
+                onClick={() => switchTab("stream")}
                 className={`pb-3 text-sm font-bold tracking-wide uppercase transition-all flex items-center gap-2 cursor-pointer ${
                   activeTab === "stream"
                     ? "border-b-2 border-primary text-primary"
@@ -214,7 +276,8 @@ export default function SettingsPage() {
                 <SettingOutlined /> {t("settings.tabs.stream")}
               </button>
               <button
-                onClick={() => { setConfigSuccess(false); setConfigError(null); setActiveTab("ai"); }}
+                disabled={savingConfig || syncing}
+                onClick={() => switchTab("ai")}
                 className={`pb-3 text-sm font-bold tracking-wide uppercase transition-all flex items-center gap-2 cursor-pointer ${
                   activeTab === "ai"
                     ? "border-b-2 border-primary text-primary"
@@ -224,7 +287,8 @@ export default function SettingsPage() {
                 <RobotOutlined /> {t("settings.tabs.ai")}
               </button>
               <button
-                onClick={() => { setConfigSuccess(false); setConfigError(null); setActiveTab("sync"); }}
+                disabled={savingConfig || syncing}
+                onClick={() => switchTab("sync")}
                 className={`pb-3 text-sm font-bold tracking-wide uppercase transition-all flex items-center gap-2 cursor-pointer ${
                   activeTab === "sync"
                     ? "border-b-2 border-primary text-primary"
@@ -234,7 +298,8 @@ export default function SettingsPage() {
                 <SyncOutlined /> {t("settings.tabs.sync")}
               </button>
               <button
-                onClick={() => { setConfigSuccess(false); setConfigError(null); setActiveTab("ddos"); }}
+                disabled={savingConfig || syncing}
+                onClick={() => switchTab("ddos")}
                 className={`pb-3 text-sm font-bold tracking-wide uppercase transition-all flex items-center gap-2 cursor-pointer ${
                   activeTab === "ddos"
                     ? "border-b-2 border-primary text-primary"
@@ -244,6 +309,28 @@ export default function SettingsPage() {
                 <WarningOutlined /> {t("settings.ddos.title")}
               </button>
             </div>
+
+            {activeTab !== "ai" && (statusError ? (
+              <div role="alert" className="flex flex-wrap items-center gap-4 rounded-xl border border-error/30 p-4 text-sm text-error">
+                {vi ? "Không tải được trạng thái nguồn log." : "Could not load stream status."}
+                <button className="font-bold underline" onClick={() => void fetchStreamStatus()}>{vi ? "Thử lại" : "Retry"}</button>
+              </div>
+            ) : status && !loadingStream && (
+              <div className="space-y-1 rounded-xl border border-outline-variant/20 bg-surface-container-low px-5 py-4 text-sm">
+                <p className="break-all font-bold text-primary">
+                  {local ? (vi ? "Nguồn trong tab" : "Local tab") : (vi ? "Nguồn trên máy chủ" : "Server source")} · {status.sourceKey}
+                </p>
+                {!local && <>
+                  {status.sourceUrl && <p className="break-all font-mono text-xs">{status.sourceUrl}</p>}
+                  <p className="text-on-surface-variant">{sourceReady
+                    ? (vi ? "Đã cấu hình PythonAnywhere. Dùng mục Đồng bộ để kiểm tra quyền đọc log." : "PythonAnywhere configured. Use Sync to verify log access.")
+                    : (vi ? "Chưa kết nối PythonAnywhere. Mở cấu hình dòng log, nhập URL HTTPS của tệp trong /var/log/ và token của tài khoản sở hữu tệp." : "PythonAnywhere is disconnected. In stream settings, enter the HTTPS URL for a file under /var/log/ and its owner's API token.")}</p>
+                  {activeTab === "ddos" && <p className="text-on-surface-variant">{vi
+                    ? "Bạn có thể lưu ngưỡng cho nguồn hiện tại trước khi có log. Máy chủ áp dụng ngưỡng khi nhận yêu cầu mới."
+                    : "You can save limits before connecting a log source. The server applies them as new events arrive."}</p>}
+                </>}
+              </div>
+            ))}
 
             {/* Tab Panels */}
             <div className="mt-6">
@@ -266,7 +353,7 @@ export default function SettingsPage() {
                       <span className="text-sm font-mono uppercase tracking-widest">{t("settings.streamForm.loading")}</span>
                     </div>
                   ) : (
-                    <form onSubmit={handleConfigSubmit} className="space-y-5">
+                    <form onSubmit={handleConfigSubmit} onChange={() => { setConfigError(null); setConfigSuccess(false); }} className="space-y-5">
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <div className="md:col-span-2">
                           <label className="block text-xs uppercase tracking-wider text-outline mb-2 font-bold">
@@ -276,7 +363,7 @@ export default function SettingsPage() {
                             type="text"
                             placeholder={language === "vi" ? "Ví dụ: pythonanywhere_example" : "e.g. pythonanywhere_example"}
                             value={sourceKey}
-                            onChange={(e) => setSourceKey(e.target.value)}
+                            onChange={(e) => { setSourceKey(e.target.value); setApiToken(""); }}
                             className="w-full rounded-xl border border-outline/30 bg-surface-container-lowest px-4 py-2.5 text-sm font-mono text-on-surface placeholder:text-outline-variant/50 focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
                           />
                         </div>
@@ -293,7 +380,7 @@ export default function SettingsPage() {
                             required
                             placeholder="https://www.pythonanywhere.com/user/username/files/var/log/username.pythonanywhere.com.access.log"
                             value={sourceUrl}
-                            onChange={(e) => setSourceUrl(e.target.value)}
+                            onChange={(e) => { setSourceUrl(e.target.value); setApiToken(""); }}
                             className="w-full rounded-xl border border-outline/30 bg-surface-container-lowest px-4 py-2.5 text-sm font-mono text-on-surface placeholder:text-outline-variant/50 focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
                           />
                         </div>
@@ -302,14 +389,17 @@ export default function SettingsPage() {
                           <label className="block text-xs uppercase tracking-wider text-outline mb-2 font-bold">
                             {t("settings.streamForm.apiToken")}
                             <span className="mt-1 block text-sm font-normal normal-case tracking-normal">
-                              {status?.tokenConfigured && (language === "vi" ? "Để trống để giữ token hiện tại. " : "Leave blank to keep the current token. ")}
+                              {needsToken
+                                ? (vi ? "Nhập token mới khi kết nối, đổi tên nguồn hoặc URL. " : "Enter a new token when connecting or changing the source key or URL. ")
+                                : (vi ? "Để trống để giữ token hiện tại. " : "Leave blank to keep the current token. ")}
                               {language === "vi" ? "Token nhập tại đây chỉ có hiệu lực đến khi máy chủ khởi động lại." : "An override lasts until the server restarts."}
                             </span>
                           </label>
                           <input
                             type="password"
                             autoComplete="new-password"
-                            required={!status?.tokenConfigured}
+                            required={needsToken}
+                            maxLength={256}
                             placeholder={language === "vi" ? "Nhập API Token bảo mật của bạn..." : "Enter your secure API Token..."}
                             value={apiToken}
                             onChange={(e) => setApiToken(e.target.value)}
@@ -329,14 +419,14 @@ export default function SettingsPage() {
                       {configSuccess && (
                         <div className="rounded-xl border border-green-500/20 bg-green-500/10 p-4 text-xs text-green-400 flex items-start gap-2">
                           <CheckCircleOutlined className="mt-0.5" />
-                          <span>{local ? (language === "vi" ? "Đã lưu tên nguồn trong tab này." : "Source name saved in this tab.") : t("settings.streamForm.success")}</span>
+                          <span>{local ? (language === "vi" ? "Đã lưu tên nguồn trong tab này." : "Source name saved in this tab.") : (vi ? "Đã lưu cấu hình. Dùng mục Đồng bộ để kiểm tra nguồn." : "Configuration saved. Use Sync to check the source.")}</span>
                         </div>
                       )}
 
                       <div className="flex justify-end pt-2">
                         <button
                           type="submit"
-                          disabled={savingConfig}
+                          disabled={savingConfig || !status}
                           className="rounded-xl bg-primary py-2.5 px-6 text-sm font-bold text-on-primary-container hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer flex items-center gap-2"
                         >
                           {savingConfig ? (
@@ -372,7 +462,7 @@ export default function SettingsPage() {
                       <span className="text-sm font-mono uppercase tracking-widest">{t("settings.streamForm.loading")}</span>
                     </div>
                   ) : (
-                    <form onSubmit={handleConfigSubmit} className="space-y-5">
+                    <form onSubmit={handleConfigSubmit} onChange={() => { setConfigError(null); setConfigSuccess(false); }} className="space-y-5">
                       <div className="flex items-center gap-3 bg-surface-container-lowest p-4 rounded-xl border border-outline-variant/20">
                         <input
                           type="checkbox"
@@ -443,14 +533,14 @@ export default function SettingsPage() {
                       {configSuccess && (
                         <div className="rounded-xl border border-green-500/20 bg-green-500/10 p-4 text-xs text-green-400 flex items-start gap-2">
                           <CheckCircleOutlined className="mt-0.5" />
-                          <span>{t("settings.ddos.success")}</span>
+                          <span>{local ? (vi ? "Đã lưu ngưỡng trong tab này." : "Limits saved in this tab.") : t("settings.ddos.success")}</span>
                         </div>
                       )}
 
                       <div className="flex justify-end pt-2">
                         <button
                           type="submit"
-                          disabled={savingConfig}
+                          disabled={savingConfig || !status}
                           className="rounded-xl bg-primary py-2.5 px-6 text-sm font-bold text-on-primary-container hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer flex items-center gap-2"
                         >
                           {savingConfig ? (
@@ -592,7 +682,7 @@ export default function SettingsPage() {
                       </div>
                       <div>
                         <h3 className="text-lg font-bold text-on-surface">{t("settings.syncTab.title")}</h3>
-                        <p className="text-xs text-on-surface-variant">{local ? (language === "vi" ? "Đọc lại nguồn dữ liệu cục bộ." : "Refresh the local data source.") : t("settings.syncTab.desc")}</p>
+                        <p className="text-xs text-on-surface-variant">{local ? (language === "vi" ? "Đọc lại nguồn dữ liệu cục bộ." : "Refresh the local data source.") : (vi ? "Đọc log mới từ PythonAnywhere và lưu vào cơ sở dữ liệu trên máy chủ." : "Read new PythonAnywhere entries into the server database.")}</p>
                       </div>
                     </div>
 
@@ -608,11 +698,11 @@ export default function SettingsPage() {
                       </div>
 
                       <div className="rounded-xl border border-outline-variant/10 bg-surface-container-lowest p-5">
-                        <span className="text-xs text-outline block">{t("settings.syncTab.lastSyncLabel")}</span>
+                        <span className="text-xs text-outline block">{vi ? "Cập nhật nguồn gần nhất" : "Latest source update"}</span>
                         <p className="text-lg font-mono font-bold text-on-surface mt-2">
                           {status ? formatTimestamp(status.updatedAt, language) : "-"}
                         </p>
-                        <span className="text-[10px] text-on-surface-variant block mt-1">{local ? (language === "vi" ? "Các thay đổi chỉ áp dụng trong tab này." : "Changes apply to this tab only.") : t("settings.syncTab.autoSyncDesc")}</span>
+                        <span className="text-[10px] text-on-surface-variant block mt-1">{local ? (language === "vi" ? "Các thay đổi chỉ áp dụng trong tab này." : "Changes apply to this tab only.") : (vi ? "Thời gian này bao gồm cả thay đổi cấu hình." : "Includes configuration changes.")}</span>
                       </div>
                     </div>
 
@@ -626,14 +716,14 @@ export default function SettingsPage() {
                     {syncSuccess && (
                       <div className="rounded-xl border border-green-500/20 bg-green-500/10 p-4 text-xs text-green-400 flex items-start gap-2">
                         <CheckCircleOutlined className="mt-0.5" />
-                        <span>{local ? (language === "vi" ? "Đã làm mới dữ liệu trong tab." : "Local data refreshed.") : t("settings.syncTab.success")}</span>
+                        <span>{local ? (language === "vi" ? "Đã làm mới dữ liệu trong tab." : "Local data refreshed.") : (vi ? "Máy chủ đã kiểm tra nguồn log." : "The server checked the log source.")}</span>
                       </div>
                     )}
 
                     <div className="flex gap-4">
                       <button
                         onClick={handleSync}
-                        disabled={syncing}
+                        disabled={syncing || loadingStream || !status || (!local && !sourceReady)}
                         className="rounded-xl bg-primary py-3 px-6 text-sm font-bold text-on-primary-container hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer flex items-center gap-2"
                       >
                         {syncing ? (
@@ -642,7 +732,7 @@ export default function SettingsPage() {
                           </>
                         ) : (
                           <>
-                            <SyncOutlined /> {t("settings.syncTab.syncButton")}
+                            <SyncOutlined /> {local ? (vi ? "Làm mới" : "Refresh") : t("settings.syncTab.syncButton")}
                           </>
                         )}
                       </button>
@@ -657,7 +747,7 @@ export default function SettingsPage() {
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
                       <div>
                         <span className="text-on-surface-variant/70 block">Database</span>
-                        <span className="font-mono text-on-surface font-bold block mt-1">MySQL</span>
+                        <span className="font-mono text-on-surface font-bold block mt-1">{local ? "sessionStorage" : "MySQL / TiDB"}</span>
                       </div>
                       <div>
                         <span className="text-on-surface-variant/70 block">Backend Server</span>

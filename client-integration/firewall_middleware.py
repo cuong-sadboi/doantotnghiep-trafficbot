@@ -1,5 +1,7 @@
 import os
 from html import escape
+from datetime import datetime
+from urllib.parse import urlsplit
 import time
 import requests
 from flask import request, Response
@@ -12,6 +14,11 @@ class FirewallMiddleware:
         :param cache_ttl: Thời gian sống (giây) của bộ đệm cache trạng thái IP
         """
         self.backend_url = backend_url.rstrip('/')
+        target = urlsplit(self.backend_url)
+        if target.scheme != "https" and not (
+            target.scheme == "http" and target.hostname in ("localhost", "127.0.0.1", "::1")
+        ):
+            raise ValueError("Use an HTTPS backend outside loopback")
         self.cache_ttl = cache_ttl
         self.service_key = os.environ.get("FIREWALL_SERVICE_KEY", "")
         if len(self.service_key) < 32:
@@ -52,9 +59,9 @@ class FirewallMiddleware:
                     "requestsPerMinute": data.get("requestsPerMinute"),
                     "expiresAt": data.get("expiresAt")
                 }
-        except Exception as e:
-            # Ghi log lỗi kết nối nhưng cho phép request tiếp tục đi qua để đảm bảo tính sẵn sàng
-            print(f"[FirewallMiddleware] Warning: Could not connect to firewall backend: {e}")
+        except (requests.RequestException, ValueError, AttributeError):
+            # The application stays available while polling is offline.
+            print("[FirewallMiddleware] Cannot retrieve firewall decision")
         
         return {"blocked": False, "action": None, "reason": None, "requestsPerMinute": None, "expiresAt": None}
 
@@ -66,15 +73,20 @@ class FirewallMiddleware:
         cached = self.ip_status_cache.get(ip)
         
         # Nếu cache còn hiệu lực, sử dụng luôn cache
-        if cached and (now - cached["cached_at"] < self.cache_ttl):
+        if cached and now < cached["valid_until"]:
             return cached["rule"]
-        
-        # Nếu không có hoặc cache hết hạn, truy vấn backend
+
         rule = self.query_backend_status(ip)
-        self.ip_status_cache[ip] = {
-            "rule": rule,
-            "cached_at": now
-        }
+        valid_until = now + self.cache_ttl
+        if rule.get("expiresAt") is not None:
+            try:
+                deadline = datetime.fromisoformat(rule["expiresAt"].replace("Z", "+00:00"))
+                if deadline.tzinfo is None or deadline.timestamp() <= time.time():
+                    return {"blocked": False}
+                valid_until = min(valid_until, deadline.timestamp())
+            except (TypeError, AttributeError, ValueError, OverflowError):
+                return {"blocked": False}
+        self.ip_status_cache[ip] = {"rule": rule, "valid_until": valid_until}
         return rule
 
     def check_rate_limit(self, ip, max_rpm):

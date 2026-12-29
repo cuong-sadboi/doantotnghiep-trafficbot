@@ -57,12 +57,18 @@ describe('HTTP access policies', () => {
           provide: StreamsService,
           useValue: {
             ingest: () => ({ ok: true }),
+            importBatch: () => ({ accepted: 1 }),
             getStatus: () => ({ ok: true }),
           },
         },
         {
           provide: FirewallService,
-          useValue: { checkIp: () => ({ blocked: false }), getRules: () => [] },
+          useValue: {
+            checkIp: () => ({ blocked: false }),
+            getRules: () => [],
+            getDeliveryStatus: () => ({ status: 'disabled' }),
+            retryDelivery: () => ({ status: 'disabled' }),
+          },
         },
       ],
     })
@@ -97,24 +103,27 @@ describe('HTTP access policies', () => {
     '/users',
     '/streams/status',
     '/firewall/rules',
+    '/firewall/delivery',
     '/ai/model-info',
     '/auth/me',
   ])('requires auth for %s', (path) =>
     request(app.getHttpServer()).get(path).expect(401),
   );
-  it.each(['/users', '/streams/status', '/firewall/rules'])(
-    'reserves %s for administrators',
-    async (path) => {
-      await request(app.getHttpServer())
-        .get(path)
-        .set('Authorization', bearer(viewer))
-        .expect(403);
-      await request(app.getHttpServer())
-        .get(path)
-        .set('Authorization', bearer(admin))
-        .expect(200);
-    },
-  );
+  it.each([
+    '/users',
+    '/streams/status',
+    '/firewall/rules',
+    '/firewall/delivery',
+  ])('reserves %s for administrators', async (path) => {
+    await request(app.getHttpServer())
+      .get(path)
+      .set('Authorization', bearer(viewer))
+      .expect(403);
+    await request(app.getHttpServer())
+      .get(path)
+      .set('Authorization', bearer(admin))
+      .expect(200);
+  });
   it('allows viewers to inspect their profile and use the model', async () => {
     await request(app.getHttpServer())
       .get('/auth/me')
@@ -156,6 +165,18 @@ describe('HTTP access policies', () => {
       .set('Authorization', firewall)
       .expect(401);
   });
+  it.each(['/streams/import', '/firewall/delivery'])(
+    'requires a verified administrator for POST %s',
+    async (path) => {
+      const post = () =>
+        request(app.getHttpServer()).post(path).send({ logText: 'sample' });
+      await post().expect(401);
+      await post().set('Authorization', collector).expect(401);
+      await post().set('Authorization', firewall).expect(401);
+      await post().set('Authorization', bearer(viewer)).expect(403);
+      await post().set('Authorization', bearer(admin)).expect(201);
+    },
+  );
   it('reserves ingestion for the collector and isolates its credential', async () => {
     await request(app.getHttpServer())
       .post('/streams/ingest')

@@ -1,101 +1,78 @@
-import time
-import os
+"""Apply the latest local snapshot on each incoming Django request."""
 import json
-from django.http import HttpResponse
+import logging
+import time
+from html import escape
+from ipaddress import ip_address, ip_network
+
 from django.conf import settings
+from django.core.cache import cache
+from django.http import HttpResponse
+
+if __package__:
+    from .django_webhook_view import clean_rules, snapshot_path
+else:
+    from django_webhook_view import clean_rules, snapshot_path
+
+logger = logging.getLogger(__name__)
+
 
 class DjangoFirewallMiddleware:
     def __init__(self, get_response):
-        """
-        Khởi tạo Django Firewall Middleware
-        """
         self.get_response = get_response
-        
-        # Đường dẫn tới file JSON chứa danh sách IP bị chặn (mặc định ở thư mục gốc dự án)
-        self.blocked_ips_file = getattr(
-            settings, 
-            'FIREWALL_BLOCKED_IPS_FILE', 
-            os.path.join(settings.BASE_DIR, 'blocked_ips.json')
-        )
-        
-        # Đếm request phục vụ Rate Limiter cục bộ: { ip: { "minute_bucket": int, "count": int } }
-        self.rate_limit_counter = {}
+        self.trusted = tuple(ip_network(cidr) for cidr in
+                             getattr(settings, "FIREWALL_TRUSTED_PROXIES", ()))
 
     def get_client_ip(self, request):
-        """
-        Lấy địa chỉ IP thật của Client (hỗ trợ đọc qua header HTTP_X_FORWARDED_FOR từ Proxy/Cloud)
-        """
-        x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
-        if x_forwarded_for:
-            # Lấy IP đầu tiên trong danh sách (IP thật của Client)
-            return x_forwarded_for.split(',')[0].strip()
-        return request.META.get('REMOTE_ADDR')
+        try:
+            peer = ip_address(request.META.get("REMOTE_ADDR"))
+        except ValueError:
+            return None
+        # Walk from the transport peer backwards. Never trust values prepended
+        # by the first untrusted client or proxy.
+        forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
+        if forwarded and self.trusted:
+            for item in reversed(forwarded.split(",")):
+                if not any(peer in network for network in self.trusted):
+                    break
+                try:
+                    peer = ip_address(item.strip())
+                except ValueError:
+                    break
+        return str(peer)
 
     def get_ip_rule(self, ip):
-        """
-        Đọc danh sách IP bị chặn từ file JSON cục bộ
-        """
-        if not os.path.exists(self.blocked_ips_file):
-            # Nếu file chưa tồn tại (chưa sync lần nào), mặc định cho qua
-            return {"blocked": False, "action": None, "reason": None, "requestsPerMinute": None}
-
         try:
-            with open(self.blocked_ips_file, 'r', encoding='utf-8') as f:
-                rules = json.load(f)
-        except Exception as e:
-            print(f"[DjangoFirewallMiddleware] Lỗi đọc file JSON: {e}")
-            return {"blocked": False, "action": None, "reason": None, "requestsPerMinute": None}
-
-        # Tìm kiếm rule tương ứng với IP của client
-        for rule in rules:
-            if rule.get("ip") == ip:
-                return {
-                    "blocked": True,
-                    "action": rule.get("action"),
-                    "reason": rule.get("reason"),
-                    "requestsPerMinute": rule.get("requestsPerMinute")
-                }
-
-        return {"blocked": False, "action": None, "reason": None, "requestsPerMinute": None}
+            with snapshot_path().open(encoding="utf-8") as stream:
+                rules = clean_rules(json.load(stream))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            logger.error("Cannot read the firewall snapshot")
+            return None
+        return next((rule for rule in rules if rule["ip"] == ip), None)
 
     def check_rate_limit(self, ip, max_rpm):
-        """
-        Kiểm tra giới hạn tần suất truy cập của IP trong phút hiện tại
-        """
-        if not max_rpm or max_rpm <= 0:
+        bucket = int(time.time() // 60)
+        key = f"log-curator:rpm:{ip}:{bucket}"
+        if cache.add(key, 1, timeout=120):
             return True
-
-        current_minute = int(time.time() / 60)
-        counter = self.rate_limit_counter.get(ip)
-
-        if not counter or counter["minute_bucket"] != current_minute:
-            # Khởi tạo chu kỳ phút mới
-            self.rate_limit_counter[ip] = {
-                "minute_bucket": current_minute,
-                "count": 1
-            }
+        try:
+            return cache.incr(key) <= max_rpm
+        except ValueError:
+            # Counter was evicted between add and incr.
+            cache.add(key, 1, timeout=120)
             return True
-        
-        counter["count"] += 1
-        print(f"[DjangoFirewallMiddleware] Rate Limit check cho IP {ip}: {counter['count']}/{max_rpm} request trong phút này.")
-        return counter["count"] <= max_rpm
 
     def __call__(self, request):
-        # Tránh chặn request gọi vào chính endpoint webhook đồng bộ
-        if request.path.rstrip('/') == '/firewall/webhook':
+        webhook = getattr(settings, "FIREWALL_WEBHOOK_PATH", "/firewall/webhook/")
+        if request.path_info == webhook:
             return self.get_response(request)
-
         ip = self.get_client_ip(request)
-        print(f"\n[DjangoFirewallMiddleware] --- Kiểm tra request từ IP: {ip} | Path: {request.path} ---")
-        
         rule = self.get_ip_rule(ip)
-
-        if rule["blocked"]:
-            print(f"[DjangoFirewallMiddleware] ALERT: IP {ip} đang bị chặn! Hành động: {rule['action']}")
-            
-            # 1. Trường hợp chặn truy cập hoàn toàn (BLOCK)
+        if rule:
             if rule["action"] == "BLOCK":
-                reason = rule.get("reason") or "Không có lý do cụ thể"
+                reason = escape(rule.get("reason") or "Không có lý do cụ thể")
                 html_content = f"""
                 <!DOCTYPE html>
                 <html>
@@ -116,20 +93,19 @@ class DjangoFirewallMiddleware:
                         <h1>Mất Quyền Truy Cập</h1>
                         <p>Địa chỉ IP của bạn đã tạm thời bị chặn khỏi hệ thống của chúng tôi bởi lớp bảo vệ an ninh Firewall.</p>
                         <div class="meta">
-                            <strong>IP của bạn:</strong> {ip}<br>
+                            <strong>IP của bạn:</strong> {escape(ip)}<br>
                             <strong>Nguyên nhân:</strong> {reason}
                         </div>
                     </div>
                 </body>
                 </html>
                 """
-                return HttpResponse(html_content, status=403)
+                return HttpResponse(html_content, status=403, headers={"Cache-Control": "no-store"})
 
             # 2. Trường hợp giới hạn tần suất (RATE_LIMIT)
             if rule["action"] == "RATE_LIMIT":
                 max_rpm = rule.get("requestsPerMinute")
                 if not self.check_rate_limit(ip, max_rpm):
-                    print(f"[DjangoFirewallMiddleware] LIMIT: IP {ip} đã vượt ngưỡng giới hạn {max_rpm} RPM!")
                     html_content = f"""
                     <!DOCTYPE html>
                     <html>
@@ -147,13 +123,14 @@ class DjangoFirewallMiddleware:
                         <div class="container">
                             <h1>Truy Cập Quá Nhanh</h1>
                             <p>Bạn đã gửi quá nhiều yêu cầu truy cập trong thời gian ngắn. Vui lòng làm chậm lại và thử lại sau ít phút.</p>
-                            <p style="font-size: 0.8rem; color: #64748b;">Giới hạn tần suất: {max_rpm} RPM | IP: {ip}</p>
+                            <p style="font-size: 0.8rem; color: #64748b;">Giới hạn tần suất: {max_rpm} RPM | IP: {escape(ip)}</p>
                         </div>
                     </body>
                     </html>
                     """
-                    return HttpResponse(html_content, status=429)
+                    return HttpResponse(html_content, status=429, headers={
+                        "Cache-Control": "no-store",
+                        "Retry-After": str(60 - int(time.time()) % 60),
+                    })
 
-        # Nếu IP an toàn, tiếp tục chuyển request cho các views xử lý
-        response = self.get_response(request)
-        return response
+        return self.get_response(request)

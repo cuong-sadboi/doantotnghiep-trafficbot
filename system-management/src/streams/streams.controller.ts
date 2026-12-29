@@ -12,6 +12,15 @@ export class StreamsController {
     return this.streamsService.ingest(logText);
   }
 
+  @Access('admin')
+  @Post('import')
+  importLogs(
+    @Body('logText') logText: string,
+    @Body('sourceKey') sourceKey: string,
+  ) {
+    return this.streamsService.importBatch(logText, sourceKey);
+  }
+
   @Get('entries')
   getEntries(
     @Query('limit') limit?: string,

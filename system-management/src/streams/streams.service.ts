@@ -1,5 +1,9 @@
 import {
+  BadGatewayException,
+  BadRequestException,
+  ConflictException,
   Injectable,
+  ServiceUnavailableException,
   Logger,
   OnModuleDestroy,
   OnModuleInit,
@@ -15,7 +19,6 @@ import { StreamIngestState } from './entities/stream-ingest-state.entity';
 import { FirewallService } from '../firewall/firewall.service';
 import { FirewallAction } from '../firewall/entities/blocked-ip.entity';
 
-import { BadRequestException, ConflictException } from '@nestjs/common';
 import type { FindManyOptions, FindOptionsWhere } from 'typeorm';
 import { AiService } from '../ai-service/ai.service';
 import { parseAccessLine } from '../ai-service/access-log';
@@ -69,34 +72,44 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
     this.sourceKey =
       this.configService.get<string>('STREAM_SOURCE_KEY') ?? 'pythonanywhere';
     this.sourceUrl = this.configService.get<string>('STREAM_SOURCE_URL') ?? '';
-    this.apiToken = this.configService.get<string>('STREAM_API_TOKEN') ?? '';
+    this.apiToken =
+      this.configService.get<string>('STREAM_API_TOKEN')?.trim() ?? '';
     this.pollIntervalMs = Number(
       this.configService.get<string>('STREAM_POLL_INTERVAL_MS') ?? 60000,
     );
-    if (!Number.isFinite(this.pollIntervalMs) || this.pollIntervalMs < 5000)
-      throw new Error('STREAM_POLL_INTERVAL_MS must be at least 5000');
+    if (
+      !Number.isSafeInteger(this.pollIntervalMs) ||
+      this.pollIntervalMs < 5000 ||
+      this.pollIntervalMs > 2147483647
+    )
+      throw new Error(
+        'STREAM_POLL_INTERVAL_MS must be between 5000 and 2147483647',
+      );
     if (this.sourceUrl) normalizeLogSource(this.sourceUrl);
   }
 
   async updateConfig(
     sourceUrl: string,
-    apiToken: string,
+    apiToken?: string,
     sourceKey = this.sourceKey,
     ddosEnabled?: boolean,
     ddosThreshold?: number,
     ddosLimitRpm?: number,
     ddosLimitDuration?: number,
   ) {
-    normalizeLogSource(sourceUrl);
-    if (typeof sourceKey !== 'string' || !/^[\w.-]{1,64}$/.test(sourceKey))
-      throw new BadRequestException('Invalid source key');
     if (this.isPolling)
       throw new ConflictException('Stream busy, retry shortly');
+    if (typeof sourceKey !== 'string' || !/^[\w.-]{1,64}$/.test(sourceKey))
+      throw new BadRequestException('Invalid source key');
     if (apiToken !== undefined && typeof apiToken !== 'string')
       throw new BadRequestException('Invalid token');
-    const token = apiToken?.trim() || this.apiToken;
-    if (!token || /[\s\r\n]/.test(token) || token.length > 256)
-      throw new BadRequestException('Specify a valid token');
+
+    const limits = {
+      ddosEnabled,
+      ddosThreshold,
+      ddosLimitRpm,
+      ddosLimitDuration,
+    };
     if (ddosEnabled !== undefined && typeof ddosEnabled !== 'boolean')
       throw new BadRequestException('Invalid protection flag');
     for (const limit of [ddosThreshold, ddosLimitRpm, ddosLimitDuration]) {
@@ -106,35 +119,59 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
       )
         throw new BadRequestException('Invalid rate limit');
     }
+
+    // Limits-only changes must not switch sources or interrupt polling.
+    if (sourceUrl === '' && !apiToken?.trim()) {
+      if (
+        sourceKey !== this.sourceKey ||
+        Object.values(limits).every((v) => v === undefined)
+      )
+        throw new BadRequestException('Provide limits for the current stream');
+      this.isPolling = true;
+      try {
+        const state = await this.getOrCreateState();
+        await this.stateRepository.save({
+          ...state,
+          ...limits,
+          apiToken: null,
+        });
+      } finally {
+        this.isPolling = false;
+      }
+      return { success: true };
+    }
+
+    const url = normalizeLogSource(sourceUrl);
+    const sameSource =
+      sourceKey === this.sourceKey &&
+      !!this.sourceUrl &&
+      normalizeLogSource(this.sourceUrl) === url;
+    const token = apiToken?.trim() || (sameSource ? this.apiToken : '');
+    if (!token || /\s/.test(token) || token.length > 256)
+      throw new BadRequestException('Specify a valid token for this source');
+
     this.isPolling = true;
     try {
-      const existing = await this.stateRepository.findOne({
-        where: { sourceKey },
-      });
-      const state = existing ?? this.stateRepository.create({ sourceKey });
-      if (state.sourceUrl !== sourceUrl) {
-        state.lastByteOffset = 0;
-        state.lastPartialLine = null;
-      }
-      state.sourceUrl = sourceUrl;
-      state.apiToken = null;
-      if (ddosEnabled !== undefined) state.ddosEnabled = ddosEnabled;
-      if (ddosThreshold !== undefined) state.ddosThreshold = ddosThreshold;
-      if (ddosLimitRpm !== undefined) state.ddosLimitRpm = ddosLimitRpm;
-      if (ddosLimitDuration !== undefined)
-        state.ddosLimitDuration = ddosLimitDuration;
-      await this.stateRepository.save(state);
+      // Test the proposed credentials before replacing a working configuration.
+      const entries = await this.pullSource(
+        sourceKey,
+        sourceUrl,
+        token,
+        limits,
+      );
       this.sourceKey = sourceKey;
       this.sourceUrl = sourceUrl;
       this.apiToken = token;
-      this.revision++;
-      this.ml = null;
+      if (!sameSource) {
+        this.revision++;
+        this.ml = null;
+      }
+      if (entries.length) await this.afterIngest(entries);
+      this.startTimer();
+      return { success: true };
     } finally {
       this.isPolling = false;
     }
-    if (this.intervalId) clearInterval(this.intervalId);
-    this.onModuleInit();
-    return { success: true };
   }
 
   onModuleInit() {
@@ -144,18 +181,26 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
       );
       return;
     }
+    this.startTimer();
+    this.pollInBackground();
+  }
 
-    void this.pollOnce();
+  private startTimer() {
+    if (this.intervalId) clearInterval(this.intervalId);
     this.intervalId = setInterval(
-      () => void this.pollOnce(),
+      () => this.pollInBackground(),
       this.pollIntervalMs,
     );
   }
 
+  private pollInBackground() {
+    if (this.isPolling) return;
+    void this.pollOnce().catch(() => this.logger.error('Stream poll failed'));
+  }
+
   onModuleDestroy() {
-    if (this.intervalId) {
-      clearInterval(this.intervalId);
-    }
+    if (this.intervalId) clearInterval(this.intervalId);
+    this.intervalId = null;
   }
 
   async getEntries(
@@ -245,108 +290,129 @@ export class StreamsService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async pollOnce() {
-    if (this.isPolling || !this.sourceUrl || !this.apiToken) return;
+    if (this.isPolling)
+      throw new ConflictException('Stream busy, retry shortly');
+    if (!this.sourceUrl || !this.apiToken)
+      throw new BadRequestException(
+        'Configure a source and token before syncing',
+      );
     this.isPolling = true;
-
     try {
-      const content = await this.fetchLogContent();
-      if (!content) return;
-
-      const buffer = Buffer.from(content, 'utf8');
-      const currentBytes = buffer.length;
-
-      const state = await this.getOrCreateState();
-      let startOffset = state.lastByteOffset ?? 0;
-
-      if (state.sourceUrl !== this.sourceUrl) {
-        startOffset = 0;
-        state.lastPartialLine = null;
-        state.sourceUrl = this.sourceUrl;
-      }
-
-      if (currentBytes < startOffset) {
-        startOffset = 0;
-        state.lastPartialLine = null;
-      }
-
-      if (currentBytes === startOffset) {
-        await this.stateRepository.update(
-          { sourceKey: this.sourceKey },
-          { updatedAt: new Date() },
-        );
-        return;
-      }
-
-      // Keep only a byte offset. A partial line can contain credentials.
-      // Old cursors may include bytes from a line that was never committed.
-      if (state.lastPartialLine) {
-        startOffset = Math.max(
-          0,
-          startOffset - Buffer.byteLength(state.lastPartialLine),
-        );
-      }
-      const complete = buffer.lastIndexOf(10) + 1;
-      if (complete <= startOffset) return;
-      const lines = buffer
-        .subarray(startOffset, complete)
-        .toString('utf8')
-        .split(/\r?\n/);
-
-      const entries = lines
-        .map((line) => this.parseLine(line))
-        .filter((entry): entry is StreamLogEntry => Boolean(entry))
-        .map((entry) => ({ ...entry, sourceKey: this.sourceKey }));
-
-      if (entries.length > 0) {
-        await this.entryRepository.save(entries, { chunk: 250 });
-      }
-
-      await this.stateRepository.save({
-        ...state,
-        apiToken: null,
-        sourceUrl: this.sourceUrl,
-        lastByteOffset: complete,
-        lastPartialLine: null,
-      });
+      const entries = await this.pullSource(
+        this.sourceKey,
+        this.sourceUrl,
+        this.apiToken,
+      );
       if (entries.length) await this.afterIngest(entries);
-    } catch {
-      this.logger.error('Stream poll failed');
     } finally {
       this.isPolling = false;
     }
   }
 
-  private async fetchLogContent(): Promise<string | null> {
+  private async pullSource(
+    sourceKey: string,
+    sourceUrl: string,
+    token: string,
+    limits: Partial<
+      Pick<
+        StreamIngestState,
+        'ddosEnabled' | 'ddosThreshold' | 'ddosLimitRpm' | 'ddosLimitDuration'
+      >
+    > = {},
+  ) {
+    const buffer = await this.fetchLogContent(sourceUrl, token);
+    try {
+      // Commit the cursor together with the parsed rows so a failed save cannot
+      // duplicate those rows on the next poll.
+      return await this.stateRepository.manager.transaction(async (manager) => {
+        const state = await manager.findOne(StreamIngestState, {
+          where: { sourceKey },
+          lock: { mode: 'pessimistic_write' },
+        });
+        let offset = state?.lastByteOffset ?? 0;
+        if (!state || state.sourceUrl !== sourceUrl || buffer.length < offset) {
+          offset = 0;
+        } else if (state.lastPartialLine) {
+          // Migrate old cursors without persisting sensitive partial lines.
+          offset = Math.max(
+            0,
+            offset - Buffer.byteLength(state.lastPartialLine),
+          );
+        }
+        const end = sourceUrl.endsWith('.gz')
+          ? buffer.length
+          : buffer.lastIndexOf(10) + 1;
+        const entries: StreamLogEntry[] = [];
+        if (end > offset) {
+          for (const line of buffer
+            .subarray(offset, end)
+            .toString('utf8')
+            .split(/\r?\n/)) {
+            const entry = this.parseLine(line, sourceKey);
+            if (entry) entries.push(entry);
+          }
+          if (entries.length)
+            await manager.save(StreamLogEntry, entries, { chunk: 250 });
+        }
+        await manager.save(StreamIngestState, {
+          ...limits,
+          sourceKey,
+          sourceUrl,
+          apiToken: null,
+          lastByteOffset: end,
+          lastPartialLine: null,
+          updatedAt: new Date(),
+        });
+        return entries;
+      });
+    } catch {
+      throw new ServiceUnavailableException('Unable to persist the stream');
+    }
+  }
+
+  private async fetchLogContent(
+    sourceUrl: string,
+    token: string,
+  ): Promise<Buffer> {
     try {
       const response = await firstValueFrom(
-        this.httpService.get<ArrayBuffer>(normalizeLogSource(this.sourceUrl), {
+        this.httpService.get<ArrayBuffer>(normalizeLogSource(sourceUrl), {
           responseType: 'arraybuffer',
           timeout: 12000,
           maxRedirects: 0,
           maxContentLength: 8 * 1024 * 1024,
-          headers: { Authorization: 'Token ' + this.apiToken },
+          headers: { Authorization: 'Token ' + token },
         }),
       );
+      const mime = response.headers?.['content-type'];
+      if (
+        response.status !== 200 ||
+        (typeof mime === 'string' && /text\/html/i.test(mime))
+      )
+        throw new Error('Unexpected log response');
       const bytes = Buffer.from(response.data);
-      return (
-        this.sourceUrl.endsWith('.gz')
-          ? gunzipSync(bytes, { maxOutputLength: 16 * 1024 * 1024 })
-          : bytes
-      ).toString('utf8');
+      return sourceUrl.endsWith('.gz')
+        ? gunzipSync(bytes, { maxOutputLength: 16 * 1024 * 1024 })
+        : bytes;
     } catch {
-      this.logger.error('Unable to load configured access log');
-      return null;
+      throw new BadGatewayException('Unable to load configured access log');
     }
   }
 
-  private parseLine(line: string) {
+  private parseLine(line: string, sourceKey = this.sourceKey) {
     const event = parseAccessLine(line);
     if (!event) return null;
     return this.entryRepository.create({
       ...event,
-      sourceKey: this.sourceKey,
+      sourceKey,
       rawLine: '',
     });
+  }
+
+  importBatch(logText: string, sourceKey: string) {
+    if (this.isPolling || sourceKey !== this.sourceKey)
+      throw new ConflictException('Source busy or changed, refresh first');
+    return this.ingest(logText);
   }
 
   async ingest(logText: string) {
