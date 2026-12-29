@@ -18,7 +18,8 @@ import {
   YAxis,
 } from "recharts";
 import { useLanguage } from "@/context/LanguageContext";
-import { authorizedFetch } from "@/lib/auth-client";
+import { getLocalSource } from "@/lib/local-workspace";
+import { useWorkspaceApi } from "@/components/WorkspaceMode";
 
 interface StreamEntry {
   id: string;
@@ -72,6 +73,7 @@ const BOT_UA_REGEX = /bot|crawl|spider|headless|slurp|bingpreview|python-request
 const WATCHLIST_ITEMS_PER_PAGE = 10;
 
 export default function IncidentsPage() {
+  const { request, local } = useWorkspaceApi();
   const { t, language } = useLanguage();
   const [entries, setEntries] = useState<StreamEntry[]>([]);
   const [status, setStatus] = useState<StreamStatus | null>(null);
@@ -104,7 +106,7 @@ export default function IncidentsPage() {
     const durationHours = durationInput === "forever" ? 0 : Number(durationInput);
 
     try {
-      const response = await authorizedFetch(`/firewall/rules`, {
+      const response = await request(`/firewall/rules`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -121,7 +123,7 @@ export default function IncidentsPage() {
         throw new Error(body?.message || "Failed to block IP.");
       }
 
-      setBlockSuccess(language === "vi" ? "Đã áp dụng chặn IP thành công!" : "IP blocked successfully!");
+      setBlockSuccess(local ? (language === "vi" ? "Đã lưu quy tắc trong tab này." : "Rule saved in this tab.") : (language === "vi" ? "Đã lưu quy tắc trên máy chủ." : "Rule saved on the server."));
       setTimeout(() => {
         setQuickBlockIp(null);
         setBlockSuccess(null);
@@ -134,7 +136,7 @@ export default function IncidentsPage() {
   };
 
   // Timeframe states
-  const [caseType, setCaseType] = useState<"current" | "relative" | "custom">("current");
+  const [caseType, setCaseType] = useState<"all" | "current" | "relative" | "custom">(() => local && getLocalSource() === "file" ? "all" : "current");
   const [timeType, setTimeType] = useState<"day" | "week" | "month">("day");
   const [customVal, setCustomVal] = useState<string>("");
 
@@ -237,9 +239,10 @@ export default function IncidentsPage() {
         url += `?startDate=${start.toISOString()}&endDate=${end.toISOString()}`;
       }
 
+      if (cType === "all") url += "?limit=10000";
       const [entriesResponse, statusResponse] = await Promise.all([
-        authorizedFetch(url),
-        authorizedFetch(`/streams/status`),
+        request(url),
+        request(`/streams/status`),
       ]);
 
       if (!entriesResponse.ok) {
@@ -261,7 +264,7 @@ export default function IncidentsPage() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [caseType, timeType, customVal, calculateRange]);
+  }, [caseType, timeType, customVal, calculateRange, request]);
 
   // Timeframe values initializer
   useEffect(() => {
@@ -475,7 +478,7 @@ export default function IncidentsPage() {
     const { start, end } = calculateRange(caseType, timeType, customVal);
 
     // Set timeline placeholders
-    if (timeType === "day") {
+    if (caseType !== "all" && timeType === "day") {
       const baseDate = start || new Date();
       for (let h = 0; h < 24; h++) {
         const temp = new Date(baseDate);
@@ -521,7 +524,9 @@ export default function IncidentsPage() {
 
       if (!isNaN(date.getTime())) {
         let timeKey = "";
-        if (timeType === "day") {
+        if (caseType === "all") {
+          timeKey = date.toLocaleDateString("sv-SE");
+        } else if (timeType === "day") {
           const hour = date.getHours();
           const ampm = hour >= 12 ? "PM" : "AM";
           const displayHour = hour % 12 || 12;
@@ -661,16 +666,17 @@ export default function IncidentsPage() {
                   className="rounded-lg border border-outline/30 bg-surface-container-high px-3 py-2 text-sm" />
                 <select
                   value={caseType}
-                  onChange={(e) => setCaseType(e.target.value as "current" | "relative" | "custom")}
+                  onChange={(e) => setCaseType(e.target.value as "all" | "current" | "relative" | "custom")}
                   className="rounded-lg border border-outline/30 bg-surface-container-high px-3 py-2 text-xs font-semibold uppercase tracking-wide text-on-surface transition-colors hover:bg-surface-container-high/70 cursor-pointer focus:outline-none focus:ring-1 focus:ring-primary/50 font-sans"
                 >
+                  <option value="all" className="bg-surface font-sans">{t("streams.caseAll")}</option>
                   <option value="current" className="bg-surface font-sans">{t("streams.caseCurrent")}</option>
                   <option value="relative" className="bg-surface font-sans">{t("streams.caseRelative")}</option>
                   <option value="custom" className="bg-surface font-sans">{t("streams.caseCustom")}</option>
                 </select>
 
                 <select
-                  value={timeType}
+                  disabled={caseType === "all"} value={timeType}
                   onChange={(e) => setTimeType(e.target.value as typeof timeType)}
                   className="rounded-lg border border-outline/30 bg-surface-container-high px-3 py-2 text-xs font-semibold uppercase tracking-wide text-on-surface transition-colors hover:bg-surface-container-high/70 cursor-pointer focus:outline-none focus:ring-1 focus:ring-primary/50 font-sans"
                 >

@@ -75,6 +75,7 @@ export function clearAccessToken() {
   if (typeof window !== 'undefined') {
     window.localStorage.removeItem(TOKEN_KEY);
     window.sessionStorage.removeItem('log-curator:raw-access-log');
+    window.sessionStorage.removeItem('log-curator:local-workspace');
     window.dispatchEvent(new Event('auth-change'));
   }
 }

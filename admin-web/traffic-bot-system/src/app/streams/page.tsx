@@ -29,7 +29,8 @@ import {
   YAxis,
 } from "recharts";
 import { useLanguage } from "@/context/LanguageContext";
-import { authorizedFetch } from "@/lib/auth-client";
+import { getLocalSource } from "@/lib/local-workspace";
+import { useWorkspaceApi } from "@/components/WorkspaceMode";
 
 
 interface StreamEntry {
@@ -94,6 +95,7 @@ const DEFAULT_VISIBLE_ROWS = 20;
 const truncateLabel = (value: string, max = 20) => (value.length > max ? `${value.slice(0, max)}...` : value);
 
 export default function StreamsPage() {
+  const { request, local } = useWorkspaceApi();
   const { t, language } = useLanguage();
   const [entries, setEntries] = useState<StreamEntry[]>([]);
   const [status, setStatus] = useState<StreamStatus | null>(null);
@@ -123,7 +125,7 @@ export default function StreamsPage() {
     const durationHours = durationInput === "forever" ? 0 : Number(durationInput);
 
     try {
-      const response = await authorizedFetch(`/firewall/rules`, {
+      const response = await request(`/firewall/rules`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -140,7 +142,7 @@ export default function StreamsPage() {
         throw new Error(body?.message || "Failed to block IP.");
       }
 
-      setBlockSuccess(language === "vi" ? "Đã áp dụng chặn IP thành công!" : "IP blocked successfully!");
+      setBlockSuccess(local ? (language === "vi" ? "Đã lưu quy tắc trong tab này." : "Rule saved in this tab.") : (language === "vi" ? "Đã lưu quy tắc trên máy chủ." : "Rule saved on the server."));
       setTimeout(() => {
         setQuickBlockIp(null);
         setBlockSuccess(null);
@@ -153,7 +155,7 @@ export default function StreamsPage() {
   };
 
   const [watchlistPage, setWatchlistPage] = useState(1);
-  const [caseType, setCaseType] = useState<"all" | "current" | "relative" | "custom">("current");
+  const [caseType, setCaseType] = useState<"all" | "current" | "relative" | "custom">(() => local && getLocalSource() === "file" ? "all" : "current");
   const [timeType, setTimeType] = useState<"day" | "week" | "month" | "year">("day");
   const [customVal, setCustomVal] = useState<string>("");
   const calculateRange = useCallback((cType = caseType, tType = timeType, cVal = customVal) => {
@@ -278,8 +280,8 @@ export default function StreamsPage() {
       }
 
       const [entriesResponse, statusResponse] = await Promise.all([
-        authorizedFetch(url),
-        authorizedFetch(`/streams/status`),
+        request(url),
+        request(`/streams/status`),
       ]);
 
       if (!entriesResponse.ok) {
@@ -301,7 +303,7 @@ export default function StreamsPage() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [caseType, timeType, customVal, calculateRange]);
+  }, [caseType, timeType, customVal, calculateRange, request]);
 
   useEffect(() => {
     const now = new Date();
@@ -364,7 +366,9 @@ export default function StreamsPage() {
           maxDate.setHours(23, 59, 59, 999);
           const temp = new Date(minDate);
           const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-          while (temp <= maxDate) {
+          // Long ranges use only days with traffic instead of allocating years of empty buckets.
+          const fillGaps = maxDate.getTime() - minDate.getTime() < 366 * 86400000;
+          while (fillGaps && temp <= maxDate) {
             const timeKey = `${months[temp.getMonth()]} ${temp.getDate().toString().padStart(2, "0")} ${temp.getFullYear()}`;
             timeline[timeKey] = { time: timeKey, timestamp: temp.getTime(), ok: 0, warning: 0, error: 0, bandwidth: 0 };
             temp.setDate(temp.getDate() + 1);

@@ -14,7 +14,8 @@ import {
 import { useCallback, useEffect, useState } from "react";
 import { useLanguage } from "@/context/LanguageContext";
 import { translations } from "@/lib/translations";
-import { authorizedFetch } from "@/lib/auth-client";
+import { authorizedFetch, getAccessToken } from "@/lib/auth-client";
+import { useWorkspaceApi } from "@/components/WorkspaceMode";
 
 interface StreamStatus {
   tokenConfigured: boolean;
@@ -45,6 +46,7 @@ const formatTimestamp = (value?: string | null, language?: string) => {
 };
 
 export default function SettingsPage() {
+  const { request, local } = useWorkspaceApi();
   const { language, t } = useLanguage();
   const [activeTab, setActiveTab] = useState<"stream" | "ai" | "sync" | "ddos">("stream");
   const [status, setStatus] = useState<StreamStatus | null>(null);
@@ -74,7 +76,7 @@ export default function SettingsPage() {
   const fetchStreamStatus = useCallback(async () => {
     setLoadingStream(true);
     try {
-      const res = await authorizedFetch(`/streams/status`);
+      const res = await request(`/streams/status`);
       if (!res.ok) throw new Error(language === "vi" ? "Không thể tải trạng thái dòng dữ liệu." : "Unable to load stream status.");
       const data = (await res.json()) as StreamStatus;
       setStatus(data);
@@ -90,12 +92,13 @@ export default function SettingsPage() {
     } finally {
       setLoadingStream(false);
     }
-  }, [language]);
+  }, [language, request]);
 
   const fetchAIInfo = useCallback(async () => {
     setLoadingAI(true);
     setAiError(null);
     try {
+      if (!getAccessToken()) throw new Error(language === "vi" ? "Đăng nhập để xem thông số của mô hình." : "Sign in to view the model details.");
       const res = await authorizedFetch(`/ai/model-info`);
       if (!res.ok) throw new Error(language === "vi" ? "Không thể kết nối tới AI Engine." : "Failed to connect to AI Engine.");
       const data = (await res.json()) as AIModelInfo;
@@ -122,7 +125,7 @@ export default function SettingsPage() {
 
   const handleConfigSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!sourceUrl || (!apiToken.trim() && !status?.tokenConfigured)) {
+    if (!local && (!sourceUrl || (!apiToken.trim() && !status?.tokenConfigured))) {
       setConfigError(language === "vi" ? "Vui lòng điền đầy đủ URL và API Token." : "Please fill in both URL and API Token.");
       return;
     }
@@ -132,7 +135,7 @@ export default function SettingsPage() {
     setConfigSuccess(false);
 
     try {
-      const res = await authorizedFetch(`/streams/config`, {
+      const res = await request(`/streams/config`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -163,7 +166,7 @@ export default function SettingsPage() {
     setSyncSuccess(false);
 
     try {
-      const res = await authorizedFetch(`/streams/sync`, { method: "POST" });
+      const res = await request(`/streams/sync`, { method: "POST" });
       if (!res.ok) throw new Error(language === "vi" ? "Đồng bộ log thất bại." : "Log synchronization failed.");
       setSyncSuccess(true);
       fetchStreamStatus();
@@ -199,9 +202,9 @@ export default function SettingsPage() {
             </div>
 
             {/* Custom Tabs */}
-            <div className="flex border-b border-outline-variant/15 gap-8">
+            <div className="flex overflow-x-auto border-b border-outline-variant/15 gap-8">
               <button
-                onClick={() => setActiveTab("stream")}
+                onClick={() => { setConfigSuccess(false); setConfigError(null); setActiveTab("stream"); }}
                 className={`pb-3 text-sm font-bold tracking-wide uppercase transition-all flex items-center gap-2 cursor-pointer ${
                   activeTab === "stream"
                     ? "border-b-2 border-primary text-primary"
@@ -211,7 +214,7 @@ export default function SettingsPage() {
                 <SettingOutlined /> {t("settings.tabs.stream")}
               </button>
               <button
-                onClick={() => setActiveTab("ai")}
+                onClick={() => { setConfigSuccess(false); setConfigError(null); setActiveTab("ai"); }}
                 className={`pb-3 text-sm font-bold tracking-wide uppercase transition-all flex items-center gap-2 cursor-pointer ${
                   activeTab === "ai"
                     ? "border-b-2 border-primary text-primary"
@@ -221,7 +224,7 @@ export default function SettingsPage() {
                 <RobotOutlined /> {t("settings.tabs.ai")}
               </button>
               <button
-                onClick={() => setActiveTab("sync")}
+                onClick={() => { setConfigSuccess(false); setConfigError(null); setActiveTab("sync"); }}
                 className={`pb-3 text-sm font-bold tracking-wide uppercase transition-all flex items-center gap-2 cursor-pointer ${
                   activeTab === "sync"
                     ? "border-b-2 border-primary text-primary"
@@ -231,7 +234,7 @@ export default function SettingsPage() {
                 <SyncOutlined /> {t("settings.tabs.sync")}
               </button>
               <button
-                onClick={() => setActiveTab("ddos")}
+                onClick={() => { setConfigSuccess(false); setConfigError(null); setActiveTab("ddos"); }}
                 className={`pb-3 text-sm font-bold tracking-wide uppercase transition-all flex items-center gap-2 cursor-pointer ${
                   activeTab === "ddos"
                     ? "border-b-2 border-primary text-primary"
@@ -253,7 +256,7 @@ export default function SettingsPage() {
                     </div>
                     <div>
                       <h3 className="text-lg font-bold text-on-surface">{t("settings.streamForm.title")}</h3>
-                      <p className="text-xs text-on-surface-variant">{t("settings.streamForm.desc")}</p>
+                      <p className="text-xs text-on-surface-variant">{local ? (language === "vi" ? "Đặt tên nguồn cho tệp hoặc dữ liệu mẫu." : "Name the file or sample source.") : t("settings.streamForm.desc")}</p>
                     </div>
                   </div>
 
@@ -278,6 +281,9 @@ export default function SettingsPage() {
                           />
                         </div>
 
+                        {local ? <p className="md:col-span-2 text-sm text-on-surface-variant">
+                          {language === "vi" ? "Dùng Nạp tệp log ở đầu trang để đổi dữ liệu. URL và API Token của PythonAnywhere chỉ dành cho quản trị viên." : "Use Load log file above to change the data. Only administrators can set a PythonAnywhere URL and API token."}
+                        </p> : <>
                         <div className="md:col-span-2">
                           <label className="block text-xs uppercase tracking-wider text-outline mb-2 font-bold">
                             {t("settings.streamForm.sourceUrl")}
@@ -310,6 +316,7 @@ export default function SettingsPage() {
                             className="w-full rounded-xl border border-outline/30 bg-surface-container-lowest px-4 py-2.5 text-sm font-mono text-on-surface placeholder:text-outline-variant/50 focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
                           />
                         </div>
+                        </>}
                       </div>
 
                       {configError && (
@@ -322,14 +329,14 @@ export default function SettingsPage() {
                       {configSuccess && (
                         <div className="rounded-xl border border-green-500/20 bg-green-500/10 p-4 text-xs text-green-400 flex items-start gap-2">
                           <CheckCircleOutlined className="mt-0.5" />
-                          <span>{t("settings.streamForm.success")}</span>
+                          <span>{local ? (language === "vi" ? "Đã lưu tên nguồn trong tab này." : "Source name saved in this tab.") : t("settings.streamForm.success")}</span>
                         </div>
                       )}
 
                       <div className="flex justify-end pt-2">
                         <button
                           type="submit"
-                          disabled={savingConfig || configSuccess}
+                          disabled={savingConfig}
                           className="rounded-xl bg-primary py-2.5 px-6 text-sm font-bold text-on-primary-container hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer flex items-center gap-2"
                         >
                           {savingConfig ? (
@@ -443,7 +450,7 @@ export default function SettingsPage() {
                       <div className="flex justify-end pt-2">
                         <button
                           type="submit"
-                          disabled={savingConfig || configSuccess}
+                          disabled={savingConfig}
                           className="rounded-xl bg-primary py-2.5 px-6 text-sm font-bold text-on-primary-container hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer flex items-center gap-2"
                         >
                           {savingConfig ? (
@@ -585,7 +592,7 @@ export default function SettingsPage() {
                       </div>
                       <div>
                         <h3 className="text-lg font-bold text-on-surface">{t("settings.syncTab.title")}</h3>
-                        <p className="text-xs text-on-surface-variant">{t("settings.syncTab.desc")}</p>
+                        <p className="text-xs text-on-surface-variant">{local ? (language === "vi" ? "Đọc lại nguồn dữ liệu cục bộ." : "Refresh the local data source.") : t("settings.syncTab.desc")}</p>
                       </div>
                     </div>
 
@@ -605,7 +612,7 @@ export default function SettingsPage() {
                         <p className="text-lg font-mono font-bold text-on-surface mt-2">
                           {status ? formatTimestamp(status.updatedAt, language) : "-"}
                         </p>
-                        <span className="text-[10px] text-on-surface-variant block mt-1">{t("settings.syncTab.autoSyncDesc")}</span>
+                        <span className="text-[10px] text-on-surface-variant block mt-1">{local ? (language === "vi" ? "Các thay đổi chỉ áp dụng trong tab này." : "Changes apply to this tab only.") : t("settings.syncTab.autoSyncDesc")}</span>
                       </div>
                     </div>
 
@@ -619,7 +626,7 @@ export default function SettingsPage() {
                     {syncSuccess && (
                       <div className="rounded-xl border border-green-500/20 bg-green-500/10 p-4 text-xs text-green-400 flex items-start gap-2">
                         <CheckCircleOutlined className="mt-0.5" />
-                        <span>{t("settings.syncTab.success")}</span>
+                        <span>{local ? (language === "vi" ? "Đã làm mới dữ liệu trong tab." : "Local data refreshed.") : t("settings.syncTab.success")}</span>
                       </div>
                     )}
 

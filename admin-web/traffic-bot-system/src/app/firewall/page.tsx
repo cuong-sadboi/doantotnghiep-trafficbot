@@ -10,7 +10,7 @@ import {
 } from "@ant-design/icons";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLanguage } from "@/context/LanguageContext";
-import { authorizedFetch } from "@/lib/auth-client";
+import { useWorkspaceApi } from "@/components/WorkspaceMode";
 
 interface BlockedIpRule {
   id: string;
@@ -23,6 +23,7 @@ interface BlockedIpRule {
 }
 
 export default function FirewallPage() {
+  const { request, local } = useWorkspaceApi();
   const { t, language } = useLanguage();
   const [rules, setRules] = useState<BlockedIpRule[]>([]);
   const [loading, setLoading] = useState(true);
@@ -50,7 +51,7 @@ export default function FirewallPage() {
     setError(null);
 
     try {
-      const response = await authorizedFetch(`/firewall/rules`);
+      const response = await request(`/firewall/rules`);
       if (!response.ok) {
         throw new Error(language === "vi" ? "Không thể tải danh sách luật Firewall." : "Failed to load firewall rules.");
       }
@@ -62,7 +63,7 @@ export default function FirewallPage() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [language]);
+  }, [language, request]);
 
   useEffect(() => {
     fetchRules(true);
@@ -81,7 +82,7 @@ export default function FirewallPage() {
     const durationHours = durationInput === "forever" ? 0 : Number(durationInput);
 
     try {
-      const response = await authorizedFetch(`/firewall/rules`, {
+      const response = await request(`/firewall/rules`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -98,7 +99,7 @@ export default function FirewallPage() {
         throw new Error(body?.message || (language === "vi" ? "Lỗi khi áp dụng quy tắc chặn." : "Failed to apply firewall rule."));
       }
 
-      setFormSuccess(t("firewall.form.success"));
+      setFormSuccess(local ? (language === "vi" ? "Đã lưu quy tắc trong tab này." : "Rule saved in this tab.") : t("firewall.form.success"));
       setIpInput("");
       setReasonInput("");
       fetchRules(false);
@@ -113,7 +114,7 @@ export default function FirewallPage() {
 
   const handleUnblock = async (ip: string) => {
     try {
-      const response = await authorizedFetch(`/firewall/rules/${ip}`, {
+      const response = await request(`/firewall/rules/${ip}`, {
         method: "DELETE",
       });
 

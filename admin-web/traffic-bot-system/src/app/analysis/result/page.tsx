@@ -7,12 +7,15 @@ import {
   DatabaseOutlined,
   GlobalOutlined,
   LineChartOutlined,
+  RadarChartOutlined,
+  RobotOutlined,
   UserOutlined,
 } from "@ant-design/icons";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useLanguage } from "@/context/LanguageContext";
-import { authorizedFetch } from "@/lib/auth-client";
+import { authorizedFetch, getAccessToken } from "@/lib/auth-client";
 import {
   CartesianGrid,
   Cell,
@@ -37,7 +40,7 @@ const tooltipStyle = {
 interface Analysis {
   total: number;
   bots_detected: number;
-  results: {ip: string; is_bot: boolean; confidence: number; visit_count: number}[];
+  results: {ip: string; is_bot: boolean; confidence: number; visit_count: number; unique_pages: number}[];
   stats: null | {
     statusCodes: Record<string, number>;
     totalBandwidth: number;
@@ -46,7 +49,47 @@ interface Analysis {
   };
 }
 
+// Switch report layouts without persisting the original log or sending it twice.
+let latest: { token: string; data: Analysis; dispose: () => void } | undefined;
+
+function rememberReport(token: string, data: Analysis) {
+  latest?.dispose();
+  const dispose = () => {
+    window.clearTimeout(timeout);
+    window.removeEventListener("auth-change", dispose);
+    window.removeEventListener("storage", checkToken);
+    latest = undefined;
+  };
+  const checkToken = () => {
+    if (getAccessToken() !== token) dispose();
+  };
+  const timeout = window.setTimeout(dispose, 10 * 60 * 1000);
+  latest = { token, data, dispose };
+  window.addEventListener("auth-change", dispose);
+  window.addEventListener("storage", checkToken);
+}
+
+function exportSessions(data: Analysis) {
+  // Only numeric measurements and generated labels go into the CSV.
+  const aliases = new Map<string, number>();
+  const rows = data.results.map((row, index) => {
+    if (!aliases.has(row.ip)) aliases.set(row.ip, aliases.size + 1);
+    return [
+      index + 1, "IP-" + aliases.get(row.ip), row.is_bot ? "suspected_bot" : "unflagged",
+      Number(row.visit_count), Number(row.unique_pages), Number(row.confidence).toFixed(4),
+    ].join(",");
+  });
+  rows.unshift("session,ip_alias,classification,requests,unique_paths,confidence");
+  const url = URL.createObjectURL(new Blob([rows.join("\r\n")], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "log-curator-sessions.csv";
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export default function AnalysisResultPage() {
+  const summary = usePathname().replace(/\/+$/, "") === "/analysis-result";
   const { language, t } = useLanguage();
   const [loading, setLoading] = useState(true);
   const [realData, setRealData] = useState<Analysis | null>(null);
@@ -55,10 +98,16 @@ export default function AnalysisResultPage() {
   useEffect(() => {
     const controller = new AbortController();
     const send = async () => {
-      const logText = sessionStorage.getItem("log-curator:raw-access-log");
-      sessionStorage.removeItem("log-curator:raw-access-log");
       try {
-        if (!logText) return;
+        const token = getAccessToken();
+        if (!token) return;
+        const logText = sessionStorage.getItem("log-curator:raw-access-log");
+        sessionStorage.removeItem("log-curator:raw-access-log");
+        if (!logText) {
+          if (latest?.token === token) setRealData(latest.data);
+          return;
+        }
+        latest?.dispose();
         const response = await authorizedFetch("/ai/analyze-logs", {
           method: "POST",
           signal: controller.signal,
@@ -68,9 +117,13 @@ export default function AnalysisResultPage() {
         if (!response.ok) throw new Error("HTTP " + response.status);
         const data: Analysis = await response.json();
         if (!data.total || !data.stats) throw new Error("Nginx Combined · 0");
+        if (controller.signal.aborted || getAccessToken() !== token) return;
+        rememberReport(token, data);
         setRealData(data);
       } catch (error) {
-        if (!controller.signal.aborted) setErrorMessage(error instanceof Error ? error.message : "Request failed");
+        if (!controller.signal.aborted) {
+          setErrorMessage(error instanceof Error && error.message === "HTTP 400" ? "format" : "service");
+        }
       } finally {
         if (!controller.signal.aborted) setLoading(false);
       }
@@ -118,6 +171,143 @@ export default function AnalysisResultPage() {
         ).toFixed(1)
       : "0";
 
+  const reportActions = realData && (
+    <div className="flex flex-wrap items-center gap-3 text-sm text-primary">
+      <Link href="/analytics" className="hover:underline">{language === "vi" ? "Phân tích mới" : "New analysis"}</Link>
+      <Link href={summary ? "/analysis/result" : "/analysis-result"} className="hover:underline">
+        {summary ? (language === "vi" ? "Báo cáo chi tiết" : "Full report") : (language === "vi" ? "Tóm tắt" : "Summary")}
+      </Link>
+      <button type="button" onClick={() => exportSessions(realData)} className="cursor-pointer rounded-lg border border-primary/40 px-3 py-2 hover:bg-primary/10">
+        {language === "vi" ? "Xuất CSV ẩn IP" : "Export masked CSV"}
+      </button>
+    </div>
+  );
+
+  if (summary && realData) {
+    const totalCount = realData.total;
+    const botCount = realData.bots_detected;
+    const flaggedRequests = realData.results.reduce((n, r) => n + (r.is_bot ? r.visit_count : 0), 0);
+    return (
+      <main className="max-w-7xl mx-auto px-6 py-10 space-y-8">
+        <header>
+          <div className="flex items-center gap-3 text-primary mb-2">
+            <RobotOutlined />
+            <span className="text-xs uppercase tracking-[0.2em] font-semibold">{t("report.liveWorkspace")}</span>
+          </div>
+          <h1 className="text-4xl font-bold tracking-tight">{t("report.title")}</h1>
+          <p className="text-on-surface-variant mt-2 italic">{t("report.subtitle")}</p>
+        </header>
+        {reportActions}
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          {/* Summary Card */}
+          <div className="lg:col-span-2 rounded-2xl border border-outline-variant/30 bg-surface-container-low p-8 relative overflow-hidden">
+            <div className="pointer-events-none absolute -right-20 -top-20 h-64 w-64 rounded-full bg-primary/5 blur-[80px]" />
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-8 relative z-10">
+              <div className="space-y-1">
+                <p className="text-xs text-on-surface-variant uppercase font-bold tracking-wider">{language === "vi" ? "TỔNG SỐ PHIÊN" : "TOTAL SESSIONS"}</p>
+                <p className="text-4xl font-bold text-on-surface">{totalCount}</p>
+                <p className="text-xs text-green-400">{language === "vi" ? "Phân tích qua Batch API" : "Analyzed via Batch API"}</p>
+              </div>
+              <div className="space-y-1">
+                <p className="text-xs text-on-surface-variant uppercase font-bold tracking-wider">{language === "vi" ? "NGHI LÀ BOT" : "SUSPECTED BOTS"}</p>
+                <p className="text-4xl font-bold text-[#eb4349]">{botCount}</p>
+                <p className="text-xs text-error/60">{language === "vi" ? "Phiên cần xem xét" : "Sessions for review"}</p>
+              </div>
+              <div className="space-y-1">
+                <p className="text-xs text-on-surface-variant uppercase font-bold tracking-wider">{language === "vi" ? "TỶ LỆ GẮN CỜ" : "FLAGGED SHARE"}</p>
+                <p className={`text-4xl font-bold ${+botPercentage > 30 ? 'text-error' : 'text-primary'}`}>
+                  {botPercentage}%
+                </p>
+                <p className="text-xs text-outline">{language === "vi" ? "Theo số phiên" : "By session"}</p>
+              </div>
+            </div>
+
+            <div className="mt-12 p-6 rounded-xl bg-surface-container-high/40 border border-outline-variant/30">
+              <h3 className="text-lg font-bold mb-4 flex items-center gap-2">
+                <RadarChartOutlined className="text-primary" /> {language === "vi" ? "Phát hiện chính" : "Key Findings"}
+              </h3>
+              <ul className="space-y-3 text-sm text-on-surface-variant">
+                <li className="flex gap-3 items-start">
+                  <span className="h-5 w-5 rounded-full bg-primary/20 flex items-center justify-center text-primary text-[10px] shrink-0 mt-0.5">1</span>
+                  <span>{language === "vi" ? <>Random Forest đánh dấu <b>{botCount}</b> trên <b>{totalCount}</b> phiên cần xem xét.</> : <>Random Forest flagged <b>{botCount}</b> of <b>{totalCount}</b> sessions for review.</>}</span>
+                </li>
+                <li className="flex gap-3 items-start">
+                  <span className="h-5 w-5 rounded-full bg-primary/20 flex items-center justify-center text-primary text-[10px] shrink-0 mt-0.5">2</span>
+                  <span>{language === "vi" ? <>Các phiên này có <b>{flaggedRequests}</b> trên tổng số <b>{requestCount}</b> yêu cầu.</> : <>Those sessions represent <b>{flaggedRequests}</b> of <b>{requestCount}</b> requests.</>}</span>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          {/* Pie Chart Card */}
+          <div className="rounded-2xl border border-outline-variant/30 bg-surface-container-low p-8 flex flex-col items-center justify-center">
+            <h3 className="text-sm font-bold uppercase tracking-widest text-on-surface-variant mb-6">{t("report.charts.segments")}</h3>
+            <div className="h-48 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <PieChart>
+                  <Pie
+                    data={[
+                      { name: trafficSegments[1].name, value: botCount, color: "#eb4349" },
+                      { name: trafficSegments[0].name, value: totalCount - botCount, color: "#57cd81" }
+                    ]}
+                    dataKey="value"
+                    innerRadius={60}
+                    outerRadius={80}
+                    paddingAngle={5}
+                    stroke="none"
+                  >
+                    <Cell fill="#eb4349" />
+                    <Cell fill="#57cd81" />
+                  </Pie>
+                  <Tooltip contentStyle={tooltipStyle} />
+                </PieChart>
+              </ResponsiveContainer>
+            </div>
+            <div className="mt-6 flex gap-6 text-xs font-bold">
+              <div className="flex items-center gap-2"><div className="h-2 w-2 rounded-full bg-[#eb4349]" /> {trafficSegments[1].name}</div>
+              <div className="flex items-center gap-2"><div className="h-2 w-2 rounded-full bg-[#57cd81]" /> {trafficSegments[0].name}</div>
+            </div>
+          </div>
+        </div>
+
+        {/* Detailed Table */}
+        <section className="rounded-2xl border border-outline-variant/30 bg-surface-container-low overflow-hidden">
+          <div className="px-8 py-6 border-b border-outline-variant/30 flex items-center justify-between">
+            <h2 className="text-xl font-bold tracking-tight">{t("report.table.title")}</h2>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left">
+              <thead>
+                <tr className="text-[10px] uppercase tracking-widest text-on-surface-variant border-b border-[#353535]/10">
+                  <th className="px-8 py-4">{t("report.table.ip")}</th>
+                  <th className="px-8 py-4">{t("report.table.classification")}</th>
+                  <th className="px-8 py-4">{t("report.table.visits")}</th>
+                  <th className="px-8 py-4 text-right">{t("report.table.confidence")}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#353535]/10">
+                {realData.results.map((row, index) => (
+                  <tr key={row.ip + "-" + index} className="hover:bg-white/[0.02] transition-colors group">
+                    <td className="px-8 py-4 font-mono text-sm">{row.ip}</td>
+                    <td className="px-8 py-4">
+                      <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-tighter ${row.is_bot ? 'bg-error/10 text-error' : 'bg-green-500/10 text-green-400'}`}>
+                        {row.is_bot ? (language === "vi" ? "Nghi là bot" : "Suspected bot") : (language === "vi" ? "Không gắn cờ" : "Unflagged")}
+                      </span>
+                    </td>
+                    <td className="px-8 py-4 text-sm font-medium text-on-surface-variant">{row.visit_count} {language === "vi" ? "yêu cầu" : "reqs"}</td>
+                    <td className="px-8 py-4 text-right font-mono text-sm text-primary">{(row.confidence * 100).toFixed(1)}%</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
   return (
     <div className="selection:bg-primary/30 selection:text-primary min-h-screen bg-surface flex">
       <div className="flex flex-1 flex-col overflow-x-hidden">
@@ -132,7 +322,9 @@ export default function AnalysisResultPage() {
             <h2 className="text-2xl font-bold">{errorMessage ? (language === "vi" ? "Phân tích thất bại" : "Analysis Failed") : (language === "vi" ? "Không có dữ liệu" : "No Data Available")}</h2>
             <p className="text-on-surface-variant">
               {errorMessage ? (
-                <>{errorMessage} · <Link href="/analytics" className="text-primary underline">{t("navbar.analytics")}</Link></>
+                <>{errorMessage === "format"
+                  ? (language === "vi" ? "Kiểm tra định dạng Nginx Combined và kích thước log." : "Check the Nginx Combined format and log size.")
+                  : (language === "vi" ? "Không thể xử lý log lúc này. Hãy thử lại." : "Unable to process logs right now. Try again.")} · <Link href="/analytics" className="text-primary underline">{t("navbar.analytics")}</Link></>
               ) : (
                 <>
                   {language === "vi" ? (
@@ -170,6 +362,7 @@ export default function AnalysisResultPage() {
                   {t("report.updated")}
                 </p>
               </div>
+              {reportActions}
             </div>
 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
@@ -280,6 +473,7 @@ export default function AnalysisResultPage() {
                   <div className="p-4 rounded-lg bg-surface-container-high/50 border border-outline/20">
                     <p className="text-sm font-semibold mb-2">{t("report.charts.topIps")}</p>
                     <div className="space-y-1">
+                      {!realData.bots_detected && <p className="text-xs text-on-surface-variant">{language === "vi" ? "Không có phiên nào bị gắn cờ." : "No flagged sessions."}</p>}
                       {realData?.results
                         ?.filter((r) => r.is_bot)
                         .sort((a,b) => b.confidence - a.confidence).slice(0, 3)
@@ -306,6 +500,7 @@ export default function AnalysisResultPage() {
                       <th className="pb-3">{t("report.table.ip")}</th>
                       <th className="pb-3">{t("report.table.classification")}</th>
                       <th className="pb-3 text-right">{t("report.table.visits")}</th>
+                      <th className="pb-3 text-right">{language === "vi" ? "Đường dẫn riêng biệt" : "Unique paths"}</th>
                       <th className="pb-3 text-right">{t("report.table.confidence")}</th>
                     </tr>
                   </thead>
@@ -323,6 +518,7 @@ export default function AnalysisResultPage() {
                           </span>
                         </td>
                         <td className="text-right text-sm">{row.visit_count}</td>
+                        <td className="text-right text-sm">{row.unique_pages}</td>
                         <td className="text-right font-mono text-sm text-primary">
                           {(row.confidence * 100).toFixed(1)}%
                         </td>

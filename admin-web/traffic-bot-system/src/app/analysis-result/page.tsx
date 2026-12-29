@@ -1,5 +1,1 @@
-import { redirect } from "next/navigation";
-
-export default function LegacyPage() {
-  redirect("/analysis/result");
-}
+export { default } from "../analysis/result/page";

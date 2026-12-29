@@ -6,6 +6,10 @@ Analyze combined HTTP access logs, group requests into sessions, and review susp
 
 [Explore sample traffic](https://traffic-bot-frontend.onrender.com/demo) without an account. Select an IP to filter the chart. To try the model, [register as a viewer](https://traffic-bot-frontend.onrender.com/register), open [Analytics](https://traffic-bot-frontend.onrender.com/analytics) and upload [the sample log](examples/sample.log.txt). Expect two sessions from six requests. Use synthetic logs to avoid sharing personal data.
 
+[Open Streams](https://traffic-bot-frontend.onrender.com/streams) to inspect simulated requests or import an Nginx Combined log (up to 1 MiB and 10,000 entries). Guests and viewers can investigate incidents, block an IP, or change rate limits in this tab. Local rules never change a server firewall. Reset the workspace to remove local entries and rules.
+
+Administrators use the same pages with the shared API. To enable server access for the project owner, verify their account ID in the profile panel and configure ADMIN_USER_IDS on the backend. Connect an authorized source under Settings. Enforcement requires middleware at the monitored site.
+
 The hosted API connects to TiDB Cloud over TLS. On Render, schema synchronization is disabled even if a bootstrap setting is left enabled. Provision tables before deploying against a new database. Check the deployed revision at [API health](https://traffic-bot-backend-m2x1.onrender.com/health).
 
 ## Run locally
